@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.4.0";
+const UI_VERSION = "0.4.2";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -381,12 +381,12 @@ function renderControl(st) {
     key = "trip"; cls = "trip";
     msg = `<b>⚠ Over-voltage trip: output read ${fmt(c.overvoltage_trip_v, 2)} V (trip above ${fmt(c.overvoltage_trip_threshold_v, 1)} V)</b>
       <span>The gateway released at once and transmits nothing; the rectifier returns to its offline values. Check the output with a meter and find the cause before clearing.</span>`;
-    btn = `<button class="act stop" id="b-clear">Clear trip…</button>`;
+    btn = `<button class="act stop" id="b-clear">Clear trip</button>`;
   } else if (c.release_latched) {
     key = "released"; cls = "";
     msg = `<b>Released: the gateway transmits nothing on CAN</b>
       <span>The rectifier runs on its stored offline settings. ${can.rectifier_seen ? `Broadcasts seen, last ${fmtAge(can.last_rx_age_ms)} ago.` : "No rectifier frames seen yet."}</span>`;
-    btn = `<button class="act go" id="b-rearm">Start polling…</button>`;
+    btn = `<button class="act go" id="b-rearm">Start polling</button>`;
   } else {
     key = `polling-${can.state}`;
     cls = can.state === "online" || can.state === "holdoff" ? "polling" : "problem";
@@ -407,7 +407,7 @@ function renderControl(st) {
   if (c.standby === "enabled") {  // experimental: needs polling with live telemetry
     const ok = !c.release_latched && !c.overvoltage_trip && can.state === "online";
     btn += `<button class="act off" id="b-standby" ${ok ? "" : "disabled"}
-      title="${ok ? "Switch the rectifier output off (experimental)" : "Needs polling with live telemetry"}">Power off…</button>`;
+      title="${ok ? "Switch the rectifier output off (experimental)" : "Needs polling with live telemetry"}">Power off</button>`;
   }
   $("ctl").className = `card ctlc wide ${cls}`;
   $("ctl-msg").innerHTML = msg;

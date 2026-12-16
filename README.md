@@ -6,7 +6,7 @@ my LAN. I use it to provision the rectifier's settings once, and other apps read
 it. My iCharger monitor ([junsi-icharger-ctl](https://github.com/JoshuaDodds/junsi-icharger-ctl))
 reads measured PSU current instead of estimating it.
 
-**Status:** v0.4.0 runs on my rectifier. Working today:
+**Status:** v0.4.2 runs on my rectifier. Working today:
 
 - Telemetry once per second: input voltage, current, power, frequency and temperature; output
   voltage, current (fast and filtered), power, current limit in effect, Ah and Wh; efficiency,
