@@ -776,6 +776,130 @@ static void test_flat_json() {
     CHECK(!j.parse(b));
 }
 
+// ---------------------------------------------------------------- start-up hold-off
+static Frame bcast(bool ready) { return frame(ID_CURRENT_SAMPLE, {0, 1, 0, uint8_t(ready ? 0 : 1), 0, 0, 0, 0}); }
+
+static ControllerConfig holdoff_cfg() {
+  ControllerConfig cfg{};
+  cfg.startup_holdoff_ms = 20000;
+  return cfg;
+}
+
+static void test_startup_holdoff() {
+  FakeBus bus;
+  Controller c(holdoff_cfg(), bus.fn());
+  c.set_released(false, 0);  // latch says polling
+  CHECK(c.holdoff_active());
+  CHECK(c.state(0) == CanState::HOLDOFF);
+
+  // nothing heard: nothing sent, settings refused
+  uint32_t t = 0;
+  for (; t < 30000; t += 10)
+    c.loop(t);
+  CHECK(bus.sent.empty());
+  CHECK(c.holdoff_heard_ms(t) == -1);
+  CHECK(c.submit(Setting::ONLINE_VOLTAGE, 48.0, t) == SubmitResult::HOLDOFF);
+  CHECK(c.submit(Setting::OFFLINE_CURRENT, 10.0, t) == SubmitResult::HOLDOFF);
+
+  // heard for 10 s, then a 3 s gap: the timer restarts
+  for (; t < 40000; t += 10) {
+    if (t % 400 == 0)
+      c.on_frame(bcast(true), t);
+    c.loop(t);
+  }
+  CHECK(bus.sent.empty());
+  CHECK(c.holdoff_heard_ms(t) >= 9000);
+  for (; t < 43000; t += 10)
+    c.loop(t);
+  CHECK(c.holdoff_heard_ms(t) == -1);
+  CHECK(c.holdoff_active());
+
+  // heard again; a "not ready" broadcast at 53 s restarts it as well
+  for (; t < 53000; t += 10) {
+    if (t % 400 == 0)
+      c.on_frame(bcast(true), t);
+    c.loop(t);
+  }
+  c.on_frame(bcast(false), t);
+  CHECK(c.holdoff_heard_ms(t) == -1);
+  const uint32_t restart = (t / 400 + 1) * 400;  // next ready broadcast
+  for (t += 10; t < restart + 20000 - 10; t += 10) {
+    if (t % 400 == 0) {
+      c.on_frame(bcast(true), t);
+      feed_telemetry(c, t);  // telemetry seen during the hold-off does not make it "online"
+    }
+    c.loop(t);
+  }
+  CHECK(bus.sent.empty());
+  CHECK(c.holdoff_active());
+  CHECK(!c.telemetry_valid(t));
+  CHECK(c.state(t) == CanState::HOLDOFF);
+
+  // 20 s heard: the hold-off ends on one pass (no TX), the first poll follows
+  for (; t < restart + 20000 + 50; t += 10) {
+    if (t % 400 == 0)
+      c.on_frame(bcast(true), t);
+    c.loop(t);
+  }
+  CHECK(!c.holdoff_active());
+  CHECK(count_id(bus, ID_POLL) == 1);
+  CHECK(!bus.sent.empty() && bus.sent[0].id == ID_POLL);  // the poll is the first frame sent
+  CHECK(c.state(t) != CanState::HOLDOFF);
+
+  // rectifier answers: online, polls continue
+  for (; t < restart + 40000; t += 10) {
+    if (t % 400 == 0) {
+      c.on_frame(bcast(true), t);
+      feed_telemetry(c, t);
+    }
+    c.loop(t);
+  }
+  CHECK(c.state(t) == CanState::ONLINE);
+  const size_t polls = count_id(bus, ID_POLL);
+  CHECK(polls >= 19);
+
+  // rectifier goes silent: after 10 s the hold-off applies again and every TX stops
+  const uint32_t silent_from = t;
+  for (; t < silent_from + 10500; t += 10)
+    c.loop(t);
+  CHECK(c.holdoff_active());
+  CHECK(c.state(t) == CanState::HOLDOFF);
+  const size_t sent_at_rearm = bus.sent.size();
+  CHECK(sent_at_rearm <= polls + 11);
+  for (; t < silent_from + 60000; t += 10)
+    c.loop(t);
+  CHECK(bus.sent.size() == sent_at_rearm);
+  for (const auto &f : bus.sent)
+    CHECK(f.id != ID_SET);  // the hold-off never sends a setting
+}
+
+static void test_startup_holdoff_tracked_while_released() {
+  FakeBus bus;
+  Controller c(holdoff_cfg(), bus.fn());
+  CHECK(c.released());
+  uint32_t t = 0;
+  for (; t < 25000; t += 10) {
+    if (t % 400 == 0)
+      c.on_frame(bcast(true), t);
+    c.loop(t);
+  }
+  CHECK(bus.sent.empty());
+  CHECK(!c.holdoff_active());  // tracked while released
+  CHECK(c.state(t) == CanState::RELEASED);
+  c.set_released(false, t);
+  c.loop(t);
+  CHECK(count_id(bus, ID_POLL) == 1);  // rearm after the hold-off polls right away
+}
+
+static void test_holdoff_disabled_by_default() {
+  FakeBus bus;
+  Controller c({1000, 3000}, bus.fn());
+  CHECK(!c.holdoff_active());
+  c.set_released(false, 0);
+  c.loop(0);
+  CHECK(count_id(bus, ID_POLL) == 1);
+}
+
 int main() {
   test_hard_voltage_cap();
   test_overvoltage_trip();
@@ -807,6 +931,9 @@ int main() {
   test_info_elabel_reads();
   test_energy();
   test_flat_json();
+  test_startup_holdoff();
+  test_startup_holdoff_tracked_while_released();
+  test_holdoff_disabled_by_default();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

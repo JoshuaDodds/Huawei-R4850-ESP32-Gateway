@@ -68,9 +68,11 @@ From my unit (no load):
   "Current scaling").
 - `output_ah` / `output_wh`: integrated from 0x81 / 0x73 per telemetry set since boot (or reset).
 - `ready`: from the rectifier's 0x1001117E broadcast (byte 3 = 0).
-- `status_bits`: bytes 2..7 of the 01 83 frame that ends each telemetry set (alarm bits, not
-  decoded yet; all zero is normal).
-- `state`: `released`, `starting`, `online`, `stale`, `bus_off`.
+- `status_bits`: bytes 2..7 of the 01 83 frame that ends each telemetry set, as hex (all zero is
+  normal). Bytes 4..7 are the 32-bit alarm/status word of Huawei's CAN protocol guide,
+  Appendix A (in patagonaa's repository), e.g. `00008000` = bit 15, CAN communication quality
+  poor. The UI does not decode them.
+- `state`: `released`, `holdoff`, `starting`, `online`, `stale`, `bus_off`.
 
 ### Settings
 
@@ -79,7 +81,8 @@ The rectifier has two sets of values (beyondlogic, patagonaa):
 - **Offline** (non-volatile, registers 01 01 voltage / 01 04 current): applied when no
   controller talks to it (about 60 s after the last frame) and stored across power loss.
 - **Online** (volatile, 01 00 / 01 03): applied while a controller is talking to it. They start
-  from the offline values when the unit enters online mode.
+  at the voltage the unit runs at when it enters online mode: the offline value on a running
+  unit (see the start-up hold-off below).
 
 The rectifier **cannot be asked for its settings**: a 0x82 read of 01 00/01/03/04 answers with
 error status 0x21 and zeros (probed on my unit, 2026-12-16). So:
@@ -152,7 +155,7 @@ Response (200):
 | 422 | `invalid_value` (`above_hard_voltage_limit`, `below_range`, `above_range`, ...) | Refused by the encoder: nothing sent |
 | 422 | result `rejected` | The rectifier refused: nothing changed |
 | 502 | result `mismatch` | Acknowledged with another value: outcome unknown |
-| 503 | `can_not_ready`, result `not_sent` | No telemetry / frame not sent: nothing changed |
+| 503 | `can_not_ready`, `startup_holdoff`, result `not_sent` | No telemetry, start-up hold-off, or frame not sent: nothing changed |
 | 504 | result `timeout` | No ACK: outcome unknown |
 
 If the offline write succeeded but the online one did not, the message says so. The offline
@@ -203,6 +206,7 @@ numbers replaced):
           "bus_errors": 0, "tx_failed": 0, "rx_dropped": 0, "bus_off_recoveries": 0,
           "rectifier_seen": true, "last_rx_age_ms": 150, "telemetry_valid": true,
           "poll_interval_ms": 1000, "stale_ms": 3000,
+          "startup_holdoff": {"active": false, "heard_ms": 120000, "required_ms": 20000},
           "counters": {"polls_sent": 27, "poll_failures": 0, "frames_rx": 511, "telemetry_frames": 351,
                        "unsolicited_rx": 76, "acks_rx": 0, "stray_acks": 0, "commands_sent": 0,
                        "reads_sent": 2, "invalid_frames": 0, "unknown_ids": 0, "unknown_fields": 0,
@@ -216,6 +220,8 @@ numbers replaced):
 - `foreign_tx_ids` counts frames carrying this gateway's own TX IDs. Non-zero means another
   controller is on the bus.
 - `ids` lists the last 16 distinct IDs with their last payload.
+- `startup_holdoff`: `active` while the gateway waits; `heard_ms` is how long the rectifier has
+  been heard without a gap (`null` if not); `required_ms` is the configured hold-off.
 
 ### Release latch
 
@@ -227,6 +233,11 @@ numbers replaced):
 - **Over-voltage trip:** an output reading above 48.8 V releases at once and latches, across
   reboots. Rearm returns `409 overvoltage_trip_latched` until `clear-trip`, which works only
   while released and does not rearm.
+- **Start-up hold-off:** after every boot the controller is listen-only, whatever the latch
+  says, until the rectifier has been heard for 20 s (`startup_holdoff`, 5–120 s) without a gap
+  over 2 s and without a "not ready" broadcast. Then the latch applies. If the rectifier is
+  silent for 10 s, the gateway stops transmitting and holds off again. My rectifier powers up at
+  46 V for a few seconds; polling during that time held it there.
 - While polling the gateway sends: `0x108040FE` (telemetry request) every second; once per boot,
   `0x108150FE` (info) and `0x1081D2FE` (E-label); settings only on request; the 0x82 probe
   only on request.

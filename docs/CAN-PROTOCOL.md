@@ -12,7 +12,8 @@ and tested in `tests/test_main.cpp`.
 Classical CAN 2.0B at 125 kbit/s, 29-bit extended IDs, DLC 8. Frames that are not extended,
 are RTR, or have a DLC other than 8 are counted as invalid and ignored. The ESP32-C5's TWAI
 controller runs through the ESP-IDF 6.1 node API (`twai_transport.*`). It is listen-only while
-released and in normal mode while polling, with at most 3 hardware retries per frame.
+released or in the start-up hold-off, and in normal mode while polling, with at most 3 hardware
+retries per frame.
 
 ID layout (patagonaa): bits 28–23 protocol (0x21 controller ↔ PSU), 22–16 address, 15–8 command,
 7 direction (1 = to PSU), 0 "more frames follow".
@@ -21,7 +22,7 @@ ID layout (patagonaa): bits 28–23 protocol (0x21 controller ↔ PSU), 22–16 
 |---|---|---|
 | TX | 0x108040FE | Telemetry request, eight zero bytes (every 1 s) |
 | RX | 0x1081407F | One telemetry register per frame |
-| RX | 0x1081407E | Last frame: `01 83` + 6 bytes of alarm bits |
+| RX | 0x1081407E | Last frame: `01 83` + 6 bytes; bytes 4–7 = alarm/status word (Huawei guide, Appendix A) |
 | TX | 0x108150FE | Info request (once after polling starts) |
 | RX | 0x1081507F / 7E | Info registers 00 01 … 00 06 |
 | TX | 0x1081D2FE | E-label request (once, after the info) |

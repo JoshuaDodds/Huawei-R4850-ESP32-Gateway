@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.3.0";
+const UI_VERSION = "0.3.1";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -359,7 +359,7 @@ function confirmDlg(opts) {
 
 // ---------------------------------------------------------------- render
 const STATE = {
-  released: ["Released", ""], starting: ["Starting", "info"], online: ["Online", "ok"],
+  released: ["Released", ""], holdoff: ["Waiting", "info"], starting: ["Starting", "info"], online: ["Online", "ok"],
   stale: ["Stale", "warn"], bus_off: ["Bus-off", "bad"], trip: ["OV TRIP", "bad"],
   offline: ["No connection", "bad"], error: ["API error", "bad"],
 };
@@ -386,14 +386,19 @@ function renderControl(st) {
     btn = `<button class="act go" id="b-rearm">Start polling…</button>`;
   } else {
     key = `polling-${can.state}`;
-    cls = can.state === "online" ? "polling" : "problem";
+    cls = can.state === "online" || can.state === "holdoff" ? "polling" : "problem";
+    const h = can.startup_holdoff || {};
     const why = {
+      holdoff: `Start-up hold-off: nothing is sent until the rectifier has been heard for ${(h.required_ms || 0) / 1000} s` +
+        (h.heard_ms == null ? " (not heard yet)." : ` (${Math.floor(h.heard_ms / 1000)} s so far).`),
       starting: "Waiting for the first telemetry.",
       online: "Telemetry is current.",
       stale: `No complete telemetry for over ${can.stale_ms / 1000} s: check wiring, termination and rectifier power.`,
       bus_off: "CAN controller bus-off: it recovers by itself; check wiring and termination.",
     }[can.state] || "";
-    msg = `<b>Polling every ${can.poll_interval_ms / 1000} s</b><span>${why}</span>`;
+    msg = can.state === "holdoff"
+      ? `<b>Waiting for the rectifier to finish starting</b><span>${why}</span>`
+      : `<b>Polling every ${can.poll_interval_ms / 1000} s</b><span>${why}</span>`;
     btn = `<button class="act stop" id="b-release">Release</button>`;
   }
   $("ctl").className = `card ctlc wide ${cls}`;
@@ -492,6 +497,9 @@ function renderCan(st) {
     ["Error state / TEC / REC", `${esc(c.error_state)} / ${c.tx_error_counter} / ${c.rx_error_counter}`],
     ["Bus errors / TX failed / RX dropped", `${c.bus_errors} / ${c.tx_failed} / ${c.rx_dropped}`],
     ["Bus-off recoveries", `${c.bus_off_recoveries}`],
+    ["Start-up hold-off", c.startup_holdoff ? (c.startup_holdoff.active
+      ? `active, heard ${c.startup_holdoff.heard_ms == null ? "–" : Math.floor(c.startup_holdoff.heard_ms / 1000) + " s"} of ${c.startup_holdoff.required_ms / 1000} s`
+      : `done (${c.startup_holdoff.required_ms / 1000} s)`) : "–"],
     ["Polls sent / failed", `${n.polls_sent} / ${n.poll_failures}`],
     ["Reads / commands sent", `${n.reads_sent} / ${n.commands_sent}`],
     ["Telemetry / broadcast frames", `${n.telemetry_frames} / ${n.unsolicited_rx}`],

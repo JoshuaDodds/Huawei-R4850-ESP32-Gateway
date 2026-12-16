@@ -72,6 +72,9 @@ check() {
   cp -r "$ROOT/esphome" "$ROOT/web" "$tmp/"
   rm -rf "$tmp/esphome/.esphome" "$tmp/esphome/secrets.yaml"
   cp "$tmp/esphome/secrets.example.yaml" "$tmp/esphome/secrets.yaml"
+  # the example's key placeholder is deliberately invalid: use a throwaway key for the test compile
+  key="$(python3 -c 'import secrets,base64; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+  sed -i "s|^api_encryption_key:.*|api_encryption_key: \"$key\"|" "$tmp/esphome/secrets.yaml"
   # reuse the build cache of the real build dir if present (much faster)
   [ -d "$ROOT/esphome/.esphome" ] && cp -r "$ROOT/esphome/.esphome" "$tmp/esphome/"
   (cd "$tmp/esphome" && "$ESPHOME" compile "$CONFIG")

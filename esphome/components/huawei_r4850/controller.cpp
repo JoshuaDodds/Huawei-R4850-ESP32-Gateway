@@ -17,6 +17,7 @@ static constexpr uint32_t INTEGRATE_MAX_GAP_MS = 5000;
 const char *can_state_str(CanState s) {
   switch (s) {
     case CanState::RELEASED: return "released";
+    case CanState::HOLDOFF: return "holdoff";
     case CanState::STARTING: return "starting";
     case CanState::ONLINE: return "online";
     case CanState::STALE: return "stale";
@@ -49,6 +50,7 @@ const char *submit_result_str(SubmitResult r) {
     case SubmitResult::UNRESOLVED: return "unresolved_command";
     case SubmitResult::RATE_LIMITED: return "rate_limited";
     case SubmitResult::INVALID_VALUE: return "invalid_value";
+    case SubmitResult::HOLDOFF: return "startup_holdoff";
   }
   return "error";
 }
@@ -82,6 +84,7 @@ bool elabel_value(const ELabel &e, const char *key, char *out, size_t out_size) 
 }
 
 Controller::Controller(ControllerConfig cfg, SendFn send) : cfg_(cfg), send_fn_(std::move(send)) {
+  holdoff_done_ = cfg_.startup_holdoff_ms == 0;
   for (size_t i = 0; i < PROBE_COUNT; i++)
     probes_[i].reg = PROBE_REGS[i];
 }
@@ -94,19 +97,55 @@ bool Controller::set_released(bool released, uint32_t now) {
     return true;
   released_ = released;
   if (released) {
-    if (cmd_.state == CmdState::QUEUED) {
-      cmd_.state = CmdState::NOT_SENT;
-      cmd_.done_at = now;
-    }
-    // Without CAN traffic the rectifier returns to its offline values (~60 s): the online values
-    // set from here are no longer in effect.
-    known_[proto::setting_index(Setting::ONLINE_VOLTAGE)].known = false;
-    known_[proto::setting_index(Setting::ONLINE_CURRENT)].known = false;
+    stop_talking_(now);
   } else {
     poll_started_ = false;  // poll on the next loop() pass
     polling_since_ = now;
   }
   return true;
+}
+
+// Stops the conversation with the rectifier: a queued command is never sent, and the online
+// values set from here are forgotten (without CAN traffic the rectifier returns to its offline
+// values after ~60 s; after a power loss it starts fresh).
+void Controller::stop_talking_(uint32_t now) {
+  if (cmd_.state == CmdState::QUEUED) {
+    cmd_.state = CmdState::NOT_SENT;
+    cmd_.done_at = now;
+  }
+  known_[proto::setting_index(Setting::ONLINE_VOLTAGE)].known = false;
+  known_[proto::setting_index(Setting::ONLINE_CURRENT)].known = false;
+}
+
+// ---------------------------------------------------------------- start-up hold-off
+bool Controller::update_holdoff_(uint32_t now) {
+  if (cfg_.startup_holdoff_ms == 0) {
+    holdoff_done_ = true;
+    return false;
+  }
+  if (holdoff_done_) {
+    if (any_rx_ && uint32_t(now - last_rx_at_) <= cfg_.holdoff_rearm_ms)
+      return false;
+    // The rectifier went silent (powered down, or the bus is gone): treat its return as a
+    // fresh start and hold off again.
+    holdoff_done_ = false;
+    heard_ = false;
+    stop_talking_(now);
+  }
+  if (heard_ && uint32_t(now - heard_last_) > cfg_.holdoff_gap_ms)
+    heard_ = false;
+  if (!heard_ || uint32_t(now - heard_since_) < cfg_.startup_holdoff_ms)
+    return false;
+  holdoff_done_ = true;
+  poll_started_ = false;  // poll on the next pass, once the node is in normal mode
+  polling_since_ = now;
+  return true;
+}
+
+int64_t Controller::holdoff_heard_ms(uint32_t now) const {
+  if (!heard_ || uint32_t(now - heard_last_) > cfg_.holdoff_gap_ms)
+    return -1;
+  return int64_t(uint32_t(now - heard_since_));
 }
 
 void Controller::restore_overvoltage_trip(bool tripped, double value) {
@@ -134,8 +173,10 @@ void Controller::loop(uint32_t now) {
     cmd_.state = CmdState::TIMEOUT;  // outcome unknown: never retried
     cmd_.done_at = now;
   }
-  if (released_)
-    return;  // no transmissions of any kind while released
+  if (update_holdoff_(now))
+    return;  // give the owner one pass to switch the node to normal mode
+  if (released_ || !holdoff_done_)
+    return;  // no transmissions of any kind while released or holding off
   if (poll_started_ && uint32_t(now - last_tx_at_) < TX_SPACING_MS)
     return;
 
@@ -198,6 +239,8 @@ SubmitResult Controller::submit(Setting s, double value, uint32_t now, uint32_t 
     return SubmitResult::RELEASED;
   if (ov_tripped_)
     return SubmitResult::TRIPPED;
+  if (!holdoff_done_)
+    return SubmitResult::HOLDOFF;
   if (bus_off_ || !telemetry_valid(now))
     return SubmitResult::CAN_NOT_READY;
   if (!cmd_finished(cmd_.state))
@@ -335,6 +378,7 @@ void Controller::on_frame(const proto::Frame &f, uint32_t now) {
     return;
   }
   note_id_(f, now);
+  bool not_ready = false;
   switch (kind) {
     case FrameKind::TELEMETRY: {
       Field field;
@@ -464,6 +508,8 @@ void Controller::on_frame(const proto::Frame &f, uint32_t now) {
         ready_seen_ = true;
         ready_ = cs.ready;
         load_raw_ = cs.load_raw;
+        if (!cs.ready)
+          not_ready = true;
       }
       break;
     }
@@ -480,6 +526,16 @@ void Controller::on_frame(const proto::Frame &f, uint32_t now) {
   }
   any_rx_ = true;
   last_rx_at_ = now;
+  // Hold-off timer: the rectifier must be heard without a gap, and not report "not ready".
+  if (not_ready) {
+    heard_ = false;
+  } else {
+    if (!heard_ || uint32_t(now - heard_last_) > cfg_.holdoff_gap_ms) {
+      heard_ = true;
+      heard_since_ = now;
+    }
+    heard_last_ = now;
+  }
 }
 
 // ---------------------------------------------------------------- state
@@ -489,7 +545,7 @@ bool Controller::fresh(Field f, uint32_t now) const {
 }
 
 bool Controller::telemetry_valid(uint32_t now) const {
-  if (released_)
+  if (released_ || !holdoff_done_)
     return false;
   for (Field f : ESSENTIAL)
     if (!fresh(f, now))
@@ -513,6 +569,8 @@ int64_t Controller::telemetry_age_ms(uint32_t now) const {
 CanState Controller::state(uint32_t now) const {
   if (released_)
     return CanState::RELEASED;
+  if (!holdoff_done_)
+    return CanState::HOLDOFF;
   if (bus_off_)
     return CanState::BUS_OFF;
   if (telemetry_valid(now))

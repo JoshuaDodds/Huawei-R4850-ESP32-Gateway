@@ -16,6 +16,7 @@ namespace r4850 {
 
 enum class CanState : uint8_t {
   RELEASED,   // release latch set: the gateway transmits nothing
+  HOLDOFF,    // start-up hold-off: listen-only until the rectifier has been heard long enough
   STARTING,   // polling, no complete telemetry yet
   ONLINE,     // polling, essential telemetry fresh
   STALE,      // polling, but essential telemetry older than stale_ms (or never after a while)
@@ -28,6 +29,12 @@ struct ControllerConfig {
   uint32_t stale_ms{3000};
   uint32_t ack_timeout_ms{1000};
   uint32_t command_gap_ms{300};    // minimum time between two setting commands
+  // Start-up hold-off: nothing is sent (the node stays listen-only) until the rectifier has been
+  // heard without a gap for this long, so it finishes its own start before the gateway talks
+  // to it. 0 disables it. The ESPHome component sets it (default 20 s).
+  uint32_t startup_holdoff_ms{0};
+  uint32_t holdoff_gap_ms{2000};     // a longer silence restarts the hold-off timer
+  uint32_t holdoff_rearm_ms{10000};  // no rectifier frame this long: hold-off applies again
 };
 
 struct FieldSample {
@@ -131,6 +138,7 @@ enum class SubmitResult : uint8_t {
   UNRESOLVED,        // the last command's outcome is unknown: clear it first
   RATE_LIMITED,      // command_gap_ms not elapsed
   INVALID_VALUE,     // encoder refused (see EncodeError)
+  HOLDOFF,           // start-up hold-off: not talking to the rectifier yet
 };
 const char *submit_result_str(SubmitResult r);
 
@@ -147,6 +155,11 @@ class Controller {
   // over-voltage trip is latched. The caller persists the latch.
   bool set_released(bool released, uint32_t now);
   bool released() const { return released_; }
+
+  // Start-up hold-off (see ControllerConfig). Independent of the release latch: it is tracked
+  // while released too. While active, loop() sends nothing and the node must be listen-only.
+  bool holdoff_active() const { return !holdoff_done_; }
+  int64_t holdoff_heard_ms(uint32_t now) const;  // -1: rectifier not heard (or gap)
 
   // Over-voltage trip: output voltage above proto::OVERVOLTAGE_TRIP_V releases immediately and
   // latches. Cleared only explicitly, and only while released.
@@ -222,10 +235,16 @@ class Controller {
   void on_ack_(const proto::Frame &f, uint32_t now);
   void integrate_(uint32_t now);
   bool send_(const proto::Frame &f, uint32_t now);
+  void stop_talking_(uint32_t now);
+  bool update_holdoff_(uint32_t now);  // true on the pass the hold-off ends
 
   ControllerConfig cfg_;
   SendFn send_fn_;
   bool released_{true};   // fail closed until the owner of this object restores the latch
+  bool holdoff_done_{false};
+  bool heard_{false};
+  uint32_t heard_since_{0};
+  uint32_t heard_last_{0};
   bool ov_tripped_{false};
   double ov_trip_value_{0.0};
   bool trip_event_{false};

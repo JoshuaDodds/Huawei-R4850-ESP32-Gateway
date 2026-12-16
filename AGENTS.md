@@ -15,8 +15,11 @@ this before writing, building or flashing:
 - Never write OVP (01 02) or any register other than 01 00, 01 01, 01 03 and 01 04.
 - Current is raw = A × 20 (r4850.c). I verified it on my unit, and it is the conservative choice.
   Do not change the factor without asking me.
-- Online mode starts from the stored offline values. I measured this on my unit (48.11 V before
-  and after). A rectifier with factory settings starts online at 53.5 V.
+- Online mode keeps the voltage the rectifier is running at when a controller starts talking to
+  it. On a running unit that is the stored offline value (I measured 48.11 V before and after).
+  At power-up my unit runs at 46 V for a few seconds; a controller that talks to it then holds
+  it at 46 V. The start-up hold-off keeps the gateway silent until that is over: keep it. A
+  rectifier with factory settings runs at 53.5 V.
 - The over-voltage trip (48.8 V) is a last line of defence, not protection.
 - If unsure whether something could raise the voltage: stop and ask me.
 

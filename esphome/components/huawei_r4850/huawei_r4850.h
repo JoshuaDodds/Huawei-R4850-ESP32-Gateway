@@ -40,6 +40,7 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   void set_always_listen_only(bool v) { always_listen_only_ = v; }
   void set_poll_interval(uint32_t ms) { cfg_.poll_interval_ms = ms; }
   void set_stale_timeout(uint32_t ms) { cfg_.stale_ms = ms; }
+  void set_startup_holdoff(uint32_t ms) { cfg_.startup_holdoff_ms = ms; }
   void set_publish_interval(uint32_t ms) { publish_interval_ms_ = ms; }
   void set_firmware_version(const char *v) { firmware_version_ = v; }
   void set_allow_settings_writes(bool v) { allow_writes_ = v; }
@@ -122,6 +123,7 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   bool transport_failed_{false};
   uint32_t transport_retry_at_{0};
   ControllerConfig cfg_{};
+  bool holdoff_was_active_{true};
   Controller *ctl_{nullptr};
   Mutex lock_;
   ESPPreferenceObject pref_;

@@ -9,6 +9,7 @@
 # Safety baseline of this firmware:
 #   - Boots RELEASED on first boot: no CAN transmissions until "Start polling" (rearm) in the UI
 #     or POST /api/v1/control/rearm. The release latch is persisted across reboots.
+#   - Every boot: listen-only until the rectifier has been heard for 20 s (start-up hold-off).
 #   - While polling: telemetry request every second, info + E-label once. Settings only on a
 #     confirmed request (offline + online pair); voltage is capped at 48.0 V in the encoder.
 #   - Output above 48.8 V: release at once and latch a trip. No raw CAN endpoint.
@@ -16,7 +17,7 @@
 substitutions:
   name: huawei-gateway
   # Project version, kept equal to ../VERSION by tools/bump_version.py. Shown in the UI footer.
-  version: "0.3.0"
+  version: "0.3.1"
   can_tx_pin: GPIO4
   can_rx_pin: GPIO5
   # "true" builds a strictly passive image: the CAN controller never leaves listen-only, so it
@@ -99,6 +100,9 @@ huawei_r4850:
   listen_only: ${can_listen_only}
   poll_interval: 1000ms
   stale_timeout: 3000ms
+  # Listen-only after every boot until the rectifier has been heard this long (it starts at 46 V
+  # for a few seconds; polling during that time held it at 46 V).
+  startup_holdoff: 20s
   firmware_version: ${version}
   # Current-limit / voltage settings over the API (written offline + online together).
   # The 48.0 V voltage cap is compiled into the encoder and applies regardless.

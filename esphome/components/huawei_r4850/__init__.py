@@ -17,6 +17,7 @@ CONF_HUAWEI_R4850_ID = "huawei_r4850_id"
 CONF_LISTEN_ONLY = "listen_only"
 CONF_POLL_INTERVAL = "poll_interval"
 CONF_STALE_TIMEOUT = "stale_timeout"
+CONF_STARTUP_HOLDOFF = "startup_holdoff"
 CONF_PUBLISH_INTERVAL = "publish_interval"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_ALLOW_SETTINGS_WRITES = "allow_settings_writes"
@@ -39,6 +40,11 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_STALE_TIMEOUT, default="3000ms"): cv.All(
             cv.positive_time_period_milliseconds,
             cv.Range(min=cv.TimePeriod(milliseconds=500), max=cv.TimePeriod(seconds=60)),
+        ),
+        # Listen-only after boot until the rectifier has been heard this long without a gap.
+        cv.Optional(CONF_STARTUP_HOLDOFF, default="20s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(seconds=5), max=cv.TimePeriod(seconds=120)),
         ),
         cv.Optional(CONF_PUBLISH_INTERVAL, default="1000ms"): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_FIRMWARE_VERSION, default="unknown"): cv.string_strict,
@@ -68,6 +74,7 @@ async def to_code(config):
     cg.add(var.set_always_listen_only(config[CONF_LISTEN_ONLY]))
     cg.add(var.set_poll_interval(config[CONF_POLL_INTERVAL].total_milliseconds))
     cg.add(var.set_stale_timeout(config[CONF_STALE_TIMEOUT].total_milliseconds))
+    cg.add(var.set_startup_holdoff(config[CONF_STARTUP_HOLDOFF].total_milliseconds))
     cg.add(var.set_publish_interval(config[CONF_PUBLISH_INTERVAL].total_milliseconds))
     cg.add(var.set_firmware_version(config[CONF_FIRMWARE_VERSION]))
     cg.add(var.set_allow_settings_writes(config[CONF_ALLOW_SETTINGS_WRITES]))

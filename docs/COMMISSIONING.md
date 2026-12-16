@@ -9,8 +9,11 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
   voltage and current limit. It returns to offline about 60 s after the last CAN frame
   (beyondlogic).
 - **Online mode:** a controller is talking to it. It uses the volatile online values. These start
-  from the offline values when it enters online mode, so polling alone does not change the
-  output. I measured this on my unit (results below).
+  at the voltage it is running at when it enters online mode, so polling a running unit does not
+  change the output. I measured this on my unit (results below).
+- **Power-up:** my unit comes up at 46.0 V (46.11 V on my meter) and moves to its stored offline
+  voltage within a few seconds. If a controller talks to it during those seconds, it stays at
+  46 V until a voltage is written. The gateway's start-up hold-off avoids this.
 - The settings cannot be read back over CAN. The only readback is register 0x76 (current limit
   in effect) and the measured output voltage.
 
@@ -19,6 +22,8 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | Situation | Behaviour |
 |---|---|
 | First boot (nothing stored) | Released: the CAN controller is listen-only and sends nothing, not even ACK bits |
+| Every boot | Start-up hold-off: listen-only until the rectifier has been heard for 20 s without a gap over 2 s (and not reporting "not ready"), then the release latch applies. Settings are refused with 503 meanwhile |
+| Rectifier silent for 10 s | Stops transmitting and holds off again until it has been heard for 20 s |
 | Release (UI button or API) | Stops all CAN transmissions at once. Stored across reboots. The rectifier returns to offline after ~60 s |
 | Start polling (UI or API, confirmed) | Sends the telemetry request every second, plus info and E-label once. Never sends a setting |
 | Output above 48.8 V | Releases at once and latches an over-voltage trip (stored across reboots). Polling stays blocked until I clear the trip |
@@ -34,8 +39,9 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 2. Open the UI and expand *CAN bus & diagnostics*. The rectifier's broadcasts must show up under
    *IDs seen* (0x1001117E, 0x100011FE). If not, check wiring and CAN-H/L.
 3. Disconnect anything valuable from the rectifier output and put a meter on it.
-4. **Start polling.** Online mode starts at the stored offline voltage. A rectifier with factory
-   settings is at 53.5 V. Check the meter, and the output voltage in the UI.
+4. **Start polling.** The first poll goes out after the start-up hold-off. Online mode keeps the
+   voltage the rectifier runs at: its stored offline voltage, 53.5 V on a rectifier with factory
+   settings. Check the meter, and the output voltage in the UI.
 5. If the stored voltage is not 48.0 V, press **Write 48.00 V** (offline and online), then set the
    current limit. Check that *In effect* matches and the meter reads about 48 V.
 6. Release, wait over 60 s, and check the meter again (offline mode). Power-cycle the mains and
@@ -52,6 +58,10 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | 2026-12-16 | Info / E-label (v0.2.0) | Nominal current 52 A, 65 operating hours, versions HW 256 / DC-DC 513 / PFC 513 |
 | 2026-12-16 | Settings via the UI (v0.2.1): 48.0 V and 40 A | All four writes acknowledged. 0x76 then read raw 800 = 40.0 A, matching. The gateway kept the acknowledged offline values across a reboot |
 | 2026-12-16 | Operating hours (0x0E) | Went from 65 to 66 during the session: a live counter |
+| 2026-12-16 | Mains power cycles, gateway polling from boot (v0.3.0) | Meter: 46.11 V until I wrote 48.0 V. Alarm bit 15 (CAN communication quality poor) set. 16 bus errors at boot |
+| 2026-12-16 | Mains power cycles: gateway released, or gateway unpowered during power-up | Meter: 46.11 V for a few seconds, then 48.11 V |
+| 2026-12-16 | Two mains power cycles with the start-up hold-off (v0.3.1): one immediate, one after 2 min off | Meter: 46 V briefly, then 48.11 V. First gateway reading 48.11–48.13 V, no settings written. Bit 15 set for about 4 s after the first poll, then clear. 0 bus errors |
+| 2026-12-16 | Mains off, gateway polling (v0.3.1) | The rectifier answers while the output falls from 48 V to about 13 V over about 8 s, with bits 3, 9, 17 and 29 set (protection shutdown, shut down, input undervoltage, input power failure). Then the gateway loses power |
 
 I stored my offline voltage of 48 V with r4850.c (`-s`) before this gateway existed. With those
 stored values, 0x76 reads 50.0 A.

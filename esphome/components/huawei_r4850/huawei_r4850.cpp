@@ -245,15 +245,15 @@ void HuaweiR4850::setup() {
   base_->add_handler(this);
 }
 
-// The TWAI node follows the release latch: listen-only (no TX, no ACK) while released, normal
-// mode only while polling. A build with can_listen_only stays listen-only always.
+// The TWAI node follows the release latch and the start-up hold-off: listen-only (no TX, no ACK)
+// while released or holding off, normal mode only while polling. A build with can_listen_only stays listen-only always.
 void HuaweiR4850::sync_transport_(uint32_t now) {
-  bool released;
+  bool quiet;
   {
     LockGuard g(lock_);
-    released = ctl_->released();
+    quiet = ctl_->released() || ctl_->holdoff_active();
   }
-  const TwaiMode want = (released || always_listen_only_) ? TwaiMode::LISTEN_ONLY : TwaiMode::NORMAL;
+  const TwaiMode want = (quiet || always_listen_only_) ? TwaiMode::LISTEN_ONLY : TwaiMode::NORMAL;
   if (transport_.mode() == want && !transport_failed_)
     return;
   if (transport_failed_ && int32_t(now - transport_retry_at_) < 0)
@@ -285,6 +285,14 @@ void HuaweiR4850::loop() {
     }
     if (ctl_->take_offline_event())
       offline_dirty_ = true;
+    const bool holding = ctl_->holdoff_active();
+    if (holding != holdoff_was_active_) {
+      holdoff_was_active_ = holding;
+      if (holding)
+        ESP_LOGW(TAG, "Rectifier silent: start-up hold-off again, listen-only until it is heard");
+      else
+        ESP_LOGI(TAG, "Start-up hold-off over: rectifier heard for %" PRIu32 " ms", cfg_.startup_holdoff_ms);
+    }
   }
   sync_transport_(now);  // a trip switches the node to listen-only right away
   if (latch_dirty_)
@@ -421,10 +429,11 @@ void HuaweiR4850::dump_config() {
                 "Huawei R4850G2 gateway v%s\n"
                 "  Poll interval: %" PRIu32 " ms\n"
                 "  Stale after: %" PRIu32 " ms\n"
+                "  Start-up hold-off: rectifier heard for %" PRIu32 " ms before any TX\n"
                 "  Settings writes: %s\n"
                 "  Voltage hard max: %.1f V, over-voltage trip: %.1f V\n"
                 "  Release latch: %s%s",
-                firmware_version_, cfg_.poll_interval_ms, cfg_.stale_ms, allow_writes_ ? "enabled" : "disabled",
+                firmware_version_, cfg_.poll_interval_ms, cfg_.stale_ms, cfg_.startup_holdoff_ms, allow_writes_ ? "enabled" : "disabled",
                 proto::HARD_MAX_VOLTAGE_V,
                 proto::OVERVOLTAGE_TRIP_V,
                 (ctl_ != nullptr && ctl_->released()) ? "released" : "polling",
@@ -548,6 +557,11 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
   j.key("telemetry_valid").boolean(ctl_->telemetry_valid(now));
   j.key("poll_interval_ms").integer(ctl_->config().poll_interval_ms);
   j.key("stale_ms").integer(ctl_->config().stale_ms);
+  j.key("startup_holdoff").obj();
+  j.key("active").boolean(ctl_->holdoff_active());
+  j.key("heard_ms").age(ctl_->holdoff_heard_ms(now));
+  j.key("required_ms").integer(ctl_->config().startup_holdoff_ms);
+  j.end_obj();
   j.key("counters").obj();
   j.key("polls_sent").integer(c.polls_sent);
   j.key("poll_failures").integer(c.poll_failures);
@@ -880,9 +894,13 @@ void HuaweiR4850::handle_setting_(AsyncWebServerRequest *request, const std::str
     if (o.submit != SubmitResult::ACCEPTED) {
       j.key("result").str(::r4850::submit_result_str(o.submit));
       j.end_obj();
-      code = o.submit == SubmitResult::CAN_NOT_READY ? 503 : o.submit == SubmitResult::INVALID_VALUE ? 422 : 409;
+      code = (o.submit == SubmitResult::CAN_NOT_READY || o.submit == SubmitResult::HOLDOFF) ? 503
+             : o.submit == SubmitResult::INVALID_VALUE                                     ? 422
+                                                                                           : 409;
       msg = o.submit == SubmitResult::UNRESOLVED
                 ? "the last command's outcome is unknown: check, then POST /api/v1/settings/clear-unresolved"
+            : o.submit == SubmitResult::HOLDOFF
+                ? "start-up hold-off: the gateway is not talking to the rectifier yet"
                 : "not possible now (released, tripped, busy or no telemetry)";
       break;
     }
