@@ -21,6 +21,7 @@ CONF_STARTUP_HOLDOFF = "startup_holdoff"
 CONF_PUBLISH_INTERVAL = "publish_interval"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_ALLOW_SETTINGS_WRITES = "allow_settings_writes"
+CONF_ALLOW_STANDBY = "allow_standby"
 
 huawei_ns = cg.esphome_ns.namespace("huawei_r4850")
 HuaweiR4850 = huawei_ns.class_("HuaweiR4850", cg.Component)
@@ -51,6 +52,8 @@ CONFIG_SCHEMA = cv.Schema(
         # Online/offline setting writes over the API. The 48.0 V voltage cap is compiled into the
         # encoder and applies whatever this says.
         cv.Optional(CONF_ALLOW_SETTINGS_WRITES, default=False): cv.boolean,
+        # EXPERIMENTAL: POST /api/v1/control/standby switches the rectifier output off (01 32)
+        cv.Optional(CONF_ALLOW_STANDBY, default=False): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -78,3 +81,4 @@ async def to_code(config):
     cg.add(var.set_publish_interval(config[CONF_PUBLISH_INTERVAL].total_milliseconds))
     cg.add(var.set_firmware_version(config[CONF_FIRMWARE_VERSION]))
     cg.add(var.set_allow_settings_writes(config[CONF_ALLOW_SETTINGS_WRITES]))
+    cg.add(var.set_allow_standby(config[CONF_ALLOW_STANDBY]))

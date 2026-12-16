@@ -536,6 +536,7 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
   j.key("voltage_hard_max_v").num(proto::HARD_MAX_VOLTAGE_V, 1);
   j.key("overvoltage_trip_threshold_v").num(proto::OVERVOLTAGE_TRIP_V, 1);
   j.key("settings_writes").str(allow_writes_ ? "enabled" : "disabled");
+  j.key("standby").str(allow_standby_ ? "enabled" : "disabled");  // EXPERIMENTAL
   j.key("policy").str("hold");  // client/Wi-Fi loss: keep polling, no writes (no lease yet)
   j.end_obj();
 
@@ -638,7 +639,7 @@ void command_obj(Json &j, const ::r4850::Command &c, uint32_t now, bool unresolv
     return;
   }
   j.key("seq").integer(c.seq);
-  j.key("setting").str(proto::setting_key(c.setting));
+  j.key("setting").str(c.kind == ::r4850::CmdKind::STANDBY ? "standby" : proto::setting_key(c.setting));
   j.key("requested").num(c.requested, 3);
   j.key("raw").integer(c.raw);
   j.key("state").str(::r4850::cmd_state_str(c.state));
@@ -814,6 +815,34 @@ HuaweiR4850::CmdOutcome HuaweiR4850::run_command_(Setting s, double value) {
   if (o.submit != SubmitResult::ACCEPTED)
     return o;
   ESP_LOGW(TAG, "Setting %s = %.3f requested (cmd %" PRIu32 ")", proto::setting_key(s), value, seq);
+  o = wait_command_(o, seq);
+  if (o.cmd.state == CmdState::OK)
+    ESP_LOGW(TAG, "Setting %s acknowledged (raw %u)", proto::setting_key(s), unsigned(o.cmd.raw));
+  else
+    ESP_LOGE(TAG, "Setting %s: %s", proto::setting_key(s), ::r4850::cmd_state_str(o.cmd.state));
+  return o;
+}
+
+HuaweiR4850::CmdOutcome HuaweiR4850::run_standby_() {
+  CmdOutcome o;
+  uint32_t seq = 0;
+  {
+    LockGuard g(lock_);
+    o.submit = ctl_->submit_standby(millis(), &seq);
+  }
+  if (o.submit != SubmitResult::ACCEPTED)
+    return o;
+  ESP_LOGW(TAG, "STANDBY requested (cmd %" PRIu32 "): the output and this gateway will switch off", seq);
+  o = wait_command_(o, seq);
+  if (o.cmd.state == CmdState::OK)
+    ESP_LOGW(TAG, "Standby acknowledged");
+  else
+    ESP_LOGE(TAG, "Standby: %s", ::r4850::cmd_state_str(o.cmd.state));
+  return o;
+}
+
+// Blocks this httpd task (never the main loop) until the command finished or the ACK deadline.
+HuaweiR4850::CmdOutcome HuaweiR4850::wait_command_(CmdOutcome o, uint32_t seq) {
   const uint32_t deadline = millis() + cfg_.ack_timeout_ms + 1000;
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -824,10 +853,6 @@ HuaweiR4850::CmdOutcome HuaweiR4850::run_command_(Setting s, double value) {
     if (o.cmd.seq != seq || ::r4850::cmd_finished(o.cmd.state) || int32_t(millis() - deadline) > 0)
       break;
   }
-  if (o.cmd.state == CmdState::OK)
-    ESP_LOGW(TAG, "Setting %s acknowledged (raw %u)", proto::setting_key(s), unsigned(o.cmd.raw));
-  else
-    ESP_LOGE(TAG, "Setting %s: %s", proto::setting_key(s), ::r4850::cmd_state_str(o.cmd.state));
   return o;
 }
 
@@ -984,6 +1009,36 @@ void HuaweiR4850::handleRequest(AsyncWebServerRequest *request) {
     Json j;
     j.obj().key("accepted").boolean(true).key("control").str("polling").end_obj();
     return send_json(request, 200, j.take());
+  }
+  if (url == "/api/v1/control/standby") {
+    // EXPERIMENTAL: switches the rectifier output off (01 32 = 01). The gateway runs from that
+    // output and switches off with it; a mains power cycle brings both back.
+    if (!post)
+      return send_error(request, 405, "method_not_allowed", "use POST");
+    if (!allow_standby_)
+      return send_error(request, 403, "standby_disabled", "standby is disabled in this build (allow_standby)");
+    if (too_large)
+      return send_error(request, 413, "body_too_large", "body over 256 bytes");
+    if (!is_confirm_body(body))
+      return send_error(request, 400, "confirm_required",
+                        "send {\"confirm\":true}: the output switches off until a mains power cycle");
+    const CmdOutcome o = run_standby_();
+    Json j;
+    j.obj().key("command").str("standby");
+    int code;
+    const char *msg;
+    if (o.submit != SubmitResult::ACCEPTED) {
+      j.key("result").str(::r4850::submit_result_str(o.submit));
+      code = (o.submit == SubmitResult::CAN_NOT_READY || o.submit == SubmitResult::HOLDOFF) ? 503 : 409;
+      msg = "not possible now: nothing sent";
+    } else {
+      j.key("result").str(::r4850::cmd_state_str(o.cmd.state));
+      code = outcome_code(o.cmd.state, &msg);
+      if (code == 200)
+        msg = "standby acknowledged: the output switches off, and this gateway with it";
+    }
+    j.key("message").str(msg).end_obj();
+    return send_json(request, code, j.take());
   }
   if (url == "/api/v1/control/clear-trip") {
     if (!post)

@@ -115,9 +115,12 @@ enum class CmdState : uint8_t { IDLE, QUEUED, SENT, OK, REJECTED, TIMEOUT, NOT_S
 const char *cmd_state_str(CmdState s);
 inline bool cmd_finished(CmdState s) { return s != CmdState::QUEUED && s != CmdState::SENT; }
 
+enum class CmdKind : uint8_t { SETTING, STANDBY };
+
 struct Command {
   uint32_t seq{0};
-  proto::Setting setting{proto::Setting::ONLINE_VOLTAGE};
+  CmdKind kind{CmdKind::SETTING};
+  proto::Setting setting{proto::Setting::ONLINE_VOLTAGE};  // only for SETTING
   double requested{0};
   uint16_t raw{0};
   CmdState state{CmdState::IDLE};
@@ -183,6 +186,8 @@ class Controller {
   SubmitResult submit(proto::Setting s, double value, uint32_t now, uint32_t *seq_out = nullptr,
                       proto::EncodeError *enc_out = nullptr);
   const Command &command() const { return cmd_; }
+  // EXPERIMENTAL: one standby command (01 32 = 01), same gates and ACK handling as a setting.
+  SubmitResult submit_standby(uint32_t now, uint32_t *seq_out = nullptr);
   bool unresolved() const {
     return !cmd_.cleared && (cmd_.state == CmdState::TIMEOUT || cmd_.state == CmdState::MISMATCH);
   }
@@ -236,6 +241,7 @@ class Controller {
   void integrate_(uint32_t now);
   bool send_(const proto::Frame &f, uint32_t now);
   void stop_talking_(uint32_t now);
+  SubmitResult gate_(uint32_t now) const;  // ACCEPTED if a command may be queued now
   bool update_holdoff_(uint32_t now);  // true on the pass the hold-off ends
 
   ControllerConfig cfg_;

@@ -17,7 +17,7 @@
 substitutions:
   name: huawei-gateway
   # Project version, kept equal to ../VERSION by tools/bump_version.py. Shown in the UI footer.
-  version: "0.3.1"
+  version: "0.4.0"
   can_tx_pin: GPIO4
   can_rx_pin: GPIO5
   # "true" builds a strictly passive image: the CAN controller never leaves listen-only, so it
@@ -107,6 +107,9 @@ huawei_r4850:
   # Current-limit / voltage settings over the API (written offline + online together).
   # The 48.0 V voltage cap is compiled into the encoder and applies regardless.
   allow_settings_writes: true
+  # EXPERIMENTAL: "Power off rectifier" (standby, 01 32). The gateway switches off with the
+  # output; a mains power cycle brings both back.
+  allow_standby: true
 
 sensor:
   - platform: huawei_r4850

@@ -28,6 +28,7 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | Start polling (UI or API, confirmed) | Sends the telemetry request every second, plus info and E-label once. Never sends a setting |
 | Output above 48.8 V | Releases at once and latches an over-voltage trip (stored across reboots). Polling stays blocked until I clear the trip |
 | Settings change (UI or API, confirmed) | Writes offline, then the same online value; waits for each ACK. No retries; no answer = unknown outcome, further writes blocked until I acknowledge it |
+| Power off (UI or API, confirmed; experimental) | Sends standby (01 32 = 01) once. The output switches off, and the gateway with it. A mains power cycle brings both back |
 | Wi-Fi lost | Keeps polling on CAN, sends nothing else |
 | CAN lost / bus-off | Telemetry goes stale, writes are refused; the controller recovers by itself with backoff |
 | Gateway reboot | Restores the release latch and trip; never replays a setting |

@@ -233,8 +233,7 @@ void Controller::loop(uint32_t now) {
 }
 
 // ---------------------------------------------------------------- settings
-SubmitResult Controller::submit(Setting s, double value, uint32_t now, uint32_t *seq_out,
-                                proto::EncodeError *enc_out) {
+SubmitResult Controller::gate_(uint32_t now) const {
   if (released_)
     return SubmitResult::RELEASED;
   if (ov_tripped_)
@@ -249,6 +248,31 @@ SubmitResult Controller::submit(Setting s, double value, uint32_t now, uint32_t 
     return SubmitResult::UNRESOLVED;
   if (cmd_.seq != 0 && uint32_t(now - cmd_.done_at) < cfg_.command_gap_ms)
     return SubmitResult::RATE_LIMITED;
+  return SubmitResult::ACCEPTED;
+}
+
+SubmitResult Controller::submit_standby(uint32_t now, uint32_t *seq_out) {
+  const SubmitResult g = gate_(now);
+  if (g != SubmitResult::ACCEPTED)
+    return g;
+  cmd_ = Command{};
+  cmd_.seq = next_seq_++;
+  cmd_.kind = CmdKind::STANDBY;
+  cmd_.requested = 1;
+  cmd_.raw = 1;
+  cmd_.state = CmdState::QUEUED;
+  cmd_.queued_at = now;
+  cmd_.frame = proto::make_standby_request();
+  if (seq_out != nullptr)
+    *seq_out = cmd_.seq;
+  return SubmitResult::ACCEPTED;
+}
+
+SubmitResult Controller::submit(Setting s, double value, uint32_t now, uint32_t *seq_out,
+                                proto::EncodeError *enc_out) {
+  const SubmitResult g = gate_(now);
+  if (g != SubmitResult::ACCEPTED)
+    return g;
   proto::Frame f;
   uint16_t raw = 0;
   const proto::EncodeError e = proto::encode_setting(s, value, &f, &raw);
@@ -300,7 +324,9 @@ void Controller::on_ack_(const proto::Frame &f, uint32_t now) {
   if (!proto::decode_ack(f, &a))
     return;
   const bool waiting = cmd_.state == CmdState::SENT || (cmd_.state == CmdState::TIMEOUT && !cmd_.cleared);
-  if (!waiting || a.selector != uint8_t(cmd_.setting)) {
+  const bool standby = cmd_.kind == CmdKind::STANDBY;
+  const uint8_t selector = standby ? proto::REG_STANDBY : uint8_t(cmd_.setting);
+  if (!waiting || a.selector != selector) {
     counters_.stray_acks++;
     return;
   }
@@ -308,6 +334,15 @@ void Controller::on_ack_(const proto::Frame &f, uint32_t now) {
   cmd_.ack_status = a.status;
   cmd_.ack_raw = a.raw;
   cmd_.done_at = now;
+  if (standby) {
+    if (proto::standby_ack_ok(f)) {
+      cmd_.state = CmdState::OK;
+      cmd_.late = was_timeout;
+    } else {
+      cmd_.state = a.error ? CmdState::REJECTED : CmdState::MISMATCH;
+    }
+    return;
+  }
   if (proto::ack_matches(a, cmd_.setting, cmd_.raw)) {
     cmd_.state = CmdState::OK;
     cmd_.late = was_timeout;

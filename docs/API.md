@@ -35,6 +35,7 @@ except where they say "illustrative".
 | GET | `/api/v1/status` | Firmware, uptime, Wi-Fi, control latch, CAN health, counters, IDs seen |
 | POST | `/api/v1/control/release` | Latch release: stop **all** CAN transmissions. No body, always available |
 | POST | `/api/v1/control/rearm` | `{"confirm":true}`: start polling. Never replays a setting. 409 while a trip is latched |
+| POST | `/api/v1/control/standby` | **Experimental.** `{"confirm":true}`: switch the rectifier output off (01 32 = 01). The gateway switches off with it |
 | POST | `/api/v1/control/clear-trip` | `{"confirm":true}`: clear a latched over-voltage trip (only while released; does not rearm) |
 | POST | `/api/v1/diag/probe-settings` | `{"confirm":true}`: ask the rectifier to read 01 00/01/03/04 (0x82, read-only). Results in `/info` |
 | POST | `/api/v1/energy/reset` | Reset the Ah / Wh counters |
@@ -241,6 +242,24 @@ numbers replaced):
 - While polling the gateway sends: `0x108040FE` (telemetry request) every second; once per boot,
   `0x108150FE` (info) and `0x1081D2FE` (E-label); settings only on request; the 0x82 probe
   only on request.
+
+### Standby (experimental)
+
+`POST /api/v1/control/standby` with `{"confirm":true}` sends `0x108180FE 01 32 00 01 00 00 00 00`
+once and waits for the ACK, with the same gates and outcomes as a setting (one command at a
+time, no retries, timeout = unknown outcome). It needs `allow_standby: true` in the build (403
+`standby_disabled` otherwise). The register comes from patagonaa (`01 32`: 00 = on, 01 =
+standby, not marked persistent) and Huawei's guide (0x132, "normal single power on/off
+operation"). The gateway never sends "on": it runs from the rectifier output and switches off
+with it, and a mains power cycle of the rectifier brings both back. I have not tested this on
+my unit yet.
+
+```json
+{"command": "standby", "result": "ok",
+ "message": "standby acknowledged: the output switches off, and this gateway with it"}
+```
+
+`control.standby` in `/api/v1/status` is `enabled` or `disabled`.
 
 ### Other errors
 

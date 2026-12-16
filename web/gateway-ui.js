@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.3.1";
+const UI_VERSION = "0.4.0";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -56,6 +56,9 @@ main{display:grid;gap:14px;padding:14px;grid-template-columns:repeat(3,minmax(0,
 .kv div{display:flex;justify-content:space-between;gap:10px}
 .kv dt{color:var(--mute)}.kv dd{margin:0;font-weight:600;white-space:nowrap;text-align:right}
 .ctl{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#ctl-btn{display:flex;gap:8px}
+#ctl-btn .act{flex:1 1 0;min-width:0;white-space:nowrap}
+.act.off{background:none;border-color:var(--red);color:var(--red)}
 .ctl .msg{flex:1 1 260px;font-size:13.5px}
 .ctl .msg b{display:block;font-size:14.5px}
 .ctl .msg span{color:var(--mute)}
@@ -124,7 +127,7 @@ main{padding:8px 10px;gap:8px}
 .num{font-size:32px}.num.s{font-size:22px}
 .u{font-size:13px;margin-right:8px}
 .kv{font-size:12.5px}
-.ctl{gap:8px}.ctl .act{width:100%}
+.ctl{gap:8px}#ctl-btn{width:100%}
 .stbl td{font-size:15.5px}.stbl tbody th{font-size:12.5px;width:22%}.stbl thead th{font-size:10.5px}
 .adjust input{width:96px}
 }
@@ -401,6 +404,11 @@ function renderControl(st) {
       : `<b>Polling every ${can.poll_interval_ms / 1000} s</b><span>${why}</span>`;
     btn = `<button class="act stop" id="b-release">Release</button>`;
   }
+  if (c.standby === "enabled") {  // experimental: needs polling with live telemetry
+    const ok = !c.release_latched && !c.overvoltage_trip && can.state === "online";
+    btn += `<button class="act off" id="b-standby" ${ok ? "" : "disabled"}
+      title="${ok ? "Switch the rectifier output off (experimental)" : "Needs polling with live telemetry"}">Power off…</button>`;
+  }
   $("ctl").className = `card ctlc wide ${cls}`;
   $("ctl-msg").innerHTML = msg;
   if (key !== ctlKey) {
@@ -409,6 +417,7 @@ function renderControl(st) {
     $("b-rearm")?.addEventListener("click", doRearm);
     $("b-release")?.addEventListener("click", doRelease);
     $("b-clear")?.addEventListener("click", doClearTrip);
+    $("b-standby")?.addEventListener("click", doStandby);
   }
 }
 
@@ -649,6 +658,19 @@ async function doRearm() {
 async function doRelease() {
   try { await post("/api/v1/control/release"); toast("Released: CAN transmissions stopped", "info"); }
   catch (e) { toast(`Release failed: ${e.message}`, "bad", 10000); }
+}
+
+async function doStandby() {
+  const okd = await confirmDlg({
+    title: "Power off the rectifier?",
+    body: `<p><b>Experimental.</b> The gateway sends standby (register 01 32). The rectifier output switches off.</p>
+      <ul><li>This gateway runs from that output, so it switches off too and cannot switch the rectifier back on.</li>
+      <li>A mains power cycle of the rectifier brings both back.</li></ul>`,
+    ack: "Everything on the rectifier output may lose power now.", ok: "Power off", okClass: "stop",
+  });
+  if (!okd) return;
+  try { await post("/api/v1/control/standby", { confirm: true }); toast("Standby acknowledged: the output switches off", "info", 10000); }
+  catch (e) { toast(`Standby: ${e.message}`, "bad", 10000); }
 }
 
 async function doClearTrip() {

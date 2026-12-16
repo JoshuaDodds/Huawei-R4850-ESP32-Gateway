@@ -269,6 +269,28 @@ inline Frame make_info_request() { return make_request(ID_INFO_REQ); }
 inline Frame make_elabel_request() { return make_request(ID_ELABEL_REQ); }
 inline Frame make_get_request(uint8_t reg) { return make_request(ID_GET, 0x01, reg); }
 
+// ---- standby (register set 01 32), EXPERIMENTAL ----
+// patagonaa: `01 32 00 xx 00 00 00 00`, xx 00 = on, 01 = standby; not marked persistent. Huawei's
+// guide (0x132): "used for normal single power on/off operation". Only standby is ever built: it
+// can only switch the output off. The gateway runs from that output, so it switches itself off
+// too; a mains power cycle brings both back.
+constexpr uint8_t REG_STANDBY = 0x32;
+inline Frame make_standby_request() {
+  Frame f = make_request(ID_SET, 0x01, REG_STANDBY);
+  f.data[3] = 0x01;
+  return f;
+}
+// Success: status 0x01 and the request echoed (bytes 1..7).
+inline bool standby_ack_ok(const Frame &ack) {
+  const Frame req = make_standby_request();
+  if (classify(ack) != FrameKind::SET_ACK || ack.data[0] != 0x01)
+    return false;
+  for (int i = 1; i < 8; i++)
+    if (ack.data[i] != req.data[i])
+      return false;
+  return true;
+}
+
 // ---- settings (register set 01 0x) ----
 enum class Setting : uint8_t {
   ONLINE_VOLTAGE = 0x00,

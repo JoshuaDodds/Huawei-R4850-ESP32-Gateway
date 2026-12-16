@@ -12,7 +12,9 @@ this before writing, building or flashing:
 - Settings are written only on an explicit, confirmed request from me (UI or API), and always as
   a pair: offline first, then the same online value. Never at startup, periodically, or as a
   replay. The only voltage that can be written is 48.0 V.
-- Never write OVP (01 02) or any register other than 01 00, 01 01, 01 03 and 01 04.
+- Never write OVP (01 02) or any register other than 01 00, 01 01, 01 03 and 01 04, plus the
+  experimental standby command: 01 32 with value 01 only (output off), on my confirmed request.
+  Never send 01 32 00 (on) or 0x131 (emergency shutdown).
 - Current is raw = A × 20 (r4850.c). I verified it on my unit, and it is the conservative choice.
   Do not change the factor without asking me.
 - Online mode keeps the voltage the rectifier is running at when a controller starts talking to
