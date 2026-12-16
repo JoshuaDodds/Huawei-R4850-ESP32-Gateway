@@ -1,0 +1,270 @@
+// Rectifier service: polling, telemetry cache with per-field timestamps, release latch,
+// over-voltage trip, serialized setting commands, model info and CAN diagnostics.
+// Pure C++ (no ESPHome / ESP-IDF headers): driven by the ESPHome component on the device and by a
+// fake transport in tests/.
+//
+// Not thread-safe: the owner serialises access (the ESPHome component holds a mutex).
+// Time is a monotonic millisecond counter; all comparisons use wrap-safe uint32 arithmetic.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+
+#include "protocol.h"
+
+namespace r4850 {
+
+enum class CanState : uint8_t {
+  RELEASED,   // release latch set: the gateway transmits nothing
+  STARTING,   // polling, no complete telemetry yet
+  ONLINE,     // polling, essential telemetry fresh
+  STALE,      // polling, but essential telemetry older than stale_ms (or never after a while)
+  BUS_OFF,    // controller reports bus-off
+};
+const char *can_state_str(CanState s);
+
+struct ControllerConfig {
+  uint32_t poll_interval_ms{1000};
+  uint32_t stale_ms{3000};
+  uint32_t ack_timeout_ms{1000};
+  uint32_t command_gap_ms{300};    // minimum time between two setting commands
+};
+
+struct FieldSample {
+  bool seen{false};
+  uint32_t raw{0};
+  uint32_t at{0};
+};
+
+struct IdStat {
+  uint32_t id{0};
+  uint32_t count{0};
+  uint32_t last_at{0};
+  uint8_t data[8]{};
+};
+
+struct Counters {
+  uint32_t polls_sent{0};
+  uint32_t poll_failures{0};      // driver refused the frame (queue full, bus-off, listen-only, ...)
+  uint32_t reads_sent{0};         // info / E-label / register-get requests
+  uint32_t frames_rx{0};
+  uint32_t telemetry_frames{0};
+  uint32_t invalid_frames{0};     // standard ID, RTR, wrong DLC
+  uint32_t unknown_ids{0};
+  uint32_t unknown_fields{0};     // telemetry frames with an unknown register
+  uint32_t acks_rx{0};
+  uint32_t stray_acks{0};         // ACKs that match no outstanding command
+  uint32_t commands_sent{0};
+  uint32_t unsolicited_rx{0};
+  uint32_t foreign_tx_ids{0};     // frames with our own TX IDs: another controller on the bus
+  uint32_t overvoltage_trips{0};
+};
+
+// ---- model info (0x50 info + 0xD2 E-label) ----
+struct ModelInfo {
+  bool any{false};
+  bool has_nominal{false};
+  double nominal_a{0};
+  bool has_serial{false};
+  uint8_t serial[6]{};
+  char barcode[13]{};        // info regs 3 + 4, ASCII
+  bool has_versions{false};
+  uint16_t hw_version{0}, dcdc_version{0}, pfc_version{0};
+  bool has_slot{false};
+  uint8_t slot_top{0}, slot_bottom{0};
+  bool complete{false};      // last info register seen
+};
+
+static constexpr size_t ELABEL_MAX = 480;
+struct ELabel {
+  char text[ELABEL_MAX + 1]{};
+  size_t len{0};
+  bool complete{false};
+  bool overflow{false};
+};
+// Value of "Key=" in the E-label text, without CR/LF. False if absent.
+bool elabel_value(const ELabel &e, const char *key, char *out, size_t out_size);
+
+// ---- register-get probe (does the rectifier answer a read of a setting register?) ----
+struct Probe {
+  uint8_t reg{0};
+  bool pending{false};   // requested, not yet sent
+  bool sent{false};
+  bool answered{false};
+  uint8_t status{0};
+  uint8_t value[6]{};
+};
+
+// ---- settings ----
+struct KnownSetting {
+  bool known{false};
+  uint16_t raw{0};
+  double value{0};          // V or A
+  uint32_t at{0};           // millis of the ACK (only meaningful when from_this_boot)
+  bool from_this_boot{false};
+};
+
+enum class CmdState : uint8_t { IDLE, QUEUED, SENT, OK, REJECTED, TIMEOUT, NOT_SENT, MISMATCH };
+const char *cmd_state_str(CmdState s);
+inline bool cmd_finished(CmdState s) { return s != CmdState::QUEUED && s != CmdState::SENT; }
+
+struct Command {
+  uint32_t seq{0};
+  proto::Setting setting{proto::Setting::ONLINE_VOLTAGE};
+  double requested{0};
+  uint16_t raw{0};
+  CmdState state{CmdState::IDLE};
+  uint32_t queued_at{0}, sent_at{0}, done_at{0};
+  uint8_t ack_status{0};
+  uint32_t ack_raw{0};
+  bool late{false};          // success ACK arrived after the timeout
+  bool cleared{false};       // an unresolved outcome was acknowledged by the user
+  proto::Frame frame{};
+};
+
+enum class SubmitResult : uint8_t {
+  ACCEPTED,
+  RELEASED,          // not polling: no CAN transmissions allowed
+  TRIPPED,           // over-voltage trip latched
+  CAN_NOT_READY,     // bus-off or no valid telemetry (rectifier not answering)
+  BUSY,              // a command is outstanding
+  UNRESOLVED,        // the last command's outcome is unknown: clear it first
+  RATE_LIMITED,      // command_gap_ms not elapsed
+  INVALID_VALUE,     // encoder refused (see EncodeError)
+};
+const char *submit_result_str(SubmitResult r);
+
+class Controller {
+ public:
+  using SendFn = std::function<bool(const proto::Frame &)>;
+  static constexpr size_t MAX_IDS = 16;
+  static constexpr size_t PROBE_COUNT = 4;
+
+  Controller(ControllerConfig cfg, SendFn send);
+
+  // Release latch. released=true stops every transmission immediately. Rearm (false) starts
+  // polling; it never replays a setpoint. Rearm is refused (returns false) while the
+  // over-voltage trip is latched. The caller persists the latch.
+  bool set_released(bool released, uint32_t now);
+  bool released() const { return released_; }
+
+  // Over-voltage trip: output voltage above proto::OVERVOLTAGE_TRIP_V releases immediately and
+  // latches. Cleared only explicitly, and only while released.
+  bool overvoltage_tripped() const { return ov_tripped_; }
+  double overvoltage_trip_value() const { return ov_trip_value_; }
+  void restore_overvoltage_trip(bool tripped, double value);
+  bool clear_overvoltage_trip();
+  bool take_trip_event() {
+    const bool e = trip_event_;
+    trip_event_ = false;
+    return e;
+  }
+
+  void set_bus_off(bool bus_off) { bus_off_ = bus_off; }
+
+  void on_frame(const proto::Frame &f, uint32_t now);
+  // Sends at most one frame per call: a queued command, a due poll, or a pending read.
+  void loop(uint32_t now);
+
+  // ---- settings ----
+  SubmitResult submit(proto::Setting s, double value, uint32_t now, uint32_t *seq_out = nullptr,
+                      proto::EncodeError *enc_out = nullptr);
+  const Command &command() const { return cmd_; }
+  bool unresolved() const {
+    return !cmd_.cleared && (cmd_.state == CmdState::TIMEOUT || cmd_.state == CmdState::MISMATCH);
+  }
+  bool clear_unresolved();
+  const KnownSetting &known(proto::Setting s) const { return known_[proto::setting_index(s)]; }
+  // Restore an offline value remembered in the gateway's NVS (acknowledged earlier).
+  void restore_known(proto::Setting s, uint16_t raw, double value);
+  // True once after an offline setting was acknowledged (for the owner to persist).
+  bool take_offline_event() {
+    const bool e = offline_event_;
+    offline_event_ = false;
+    return e;
+  }
+  // Reported by the rectifier (info 00 01), for display only: current scaling is fixed (protocol.h).
+  double nominal_a() const { return info_.has_nominal ? info_.nominal_a : 0.0; }
+
+  // ---- state ----
+  CanState state(uint32_t now) const;
+  bool fresh(proto::Field f, uint32_t now) const;
+  const FieldSample &sample(proto::Field f) const { return fields_[size_t(f)]; }
+  bool telemetry_valid(uint32_t now) const;     // output voltage, output current, input voltage fresh
+  int64_t telemetry_age_ms(uint32_t now) const;  // oldest essential sample, -1 if never
+  bool rectifier_seen() const { return any_rx_; }
+  int64_t last_rx_age_ms(uint32_t now) const { return any_rx_ ? int64_t(uint32_t(now - last_rx_at_)) : -1; }
+
+  bool status_bits_seen() const { return status_bits_seen_; }
+  uint64_t status_bits() const { return status_bits_; }
+  bool ready_seen() const { return ready_seen_; }
+  bool ready() const { return ready_; }
+  uint16_t load_raw() const { return load_raw_; }
+
+  // Output charge / energy since boot (or reset), integrated per telemetry set with real elapsed time.
+  double output_ah() const { return ah_; }
+  double output_wh() const { return wh_; }
+  void reset_energy() { ah_ = wh_ = 0; }
+
+  const ModelInfo &info() const { return info_; }
+  const ELabel &elabel() const { return elabel_; }
+  const Probe *probes() const { return probes_; }
+  // Only on explicit request (diagnostics): one 0x82 register-get per setting register.
+  void request_probe();
+
+  const Counters &counters() const { return counters_; }
+  const IdStat *ids() const { return ids_; }
+  size_t id_count() const { return id_count_; }
+  const ControllerConfig &config() const { return cfg_; }
+
+ private:
+  void note_id_(const proto::Frame &f, uint32_t now);
+  void on_ack_(const proto::Frame &f, uint32_t now);
+  void integrate_(uint32_t now);
+  bool send_(const proto::Frame &f, uint32_t now);
+
+  ControllerConfig cfg_;
+  SendFn send_fn_;
+  bool released_{true};   // fail closed until the owner of this object restores the latch
+  bool ov_tripped_{false};
+  double ov_trip_value_{0.0};
+  bool trip_event_{false};
+  bool bus_off_{false};
+  bool poll_started_{false};
+  uint32_t last_poll_at_{0};
+  uint32_t polling_since_{0};
+  uint32_t last_tx_at_{0};
+  bool any_rx_{false};
+  uint32_t last_rx_at_{0};
+  FieldSample fields_[proto::FIELD_COUNT]{};
+  Counters counters_{};
+  IdStat ids_[MAX_IDS]{};
+  size_t id_count_{0};
+
+  bool status_bits_seen_{false};
+  uint64_t status_bits_{0};
+  bool ready_seen_{false};
+  bool ready_{false};
+  uint16_t load_raw_{0};
+
+  double ah_{0}, wh_{0};
+  bool integ_started_{false};
+  uint32_t integ_at_{0};
+
+  // background reads
+  ModelInfo info_{};
+  ELabel elabel_{};
+  Probe probes_[PROBE_COUNT]{};
+  uint32_t info_req_at_{0};
+  bool info_req_sent_{false};
+  uint32_t elabel_req_at_{0};
+  bool elabel_req_sent_{false};
+
+  // settings
+  Command cmd_{};
+  uint32_t next_seq_{1};
+  KnownSetting known_[proto::SETTING_COUNT]{};
+  bool offline_event_{false};
+};
+
+}  // namespace r4850

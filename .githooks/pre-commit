@@ -1,0 +1,13 @@
+#!/bin/sh
+# Every commit that changes code must bump the version (python3 tools/bump_version.py), all
+# copies of the version must match, and the host tests must pass. Docs-only commits are exempt.
+# Enable once per clone: git config core.hooksPath .githooks
+code=$(git diff --cached --name-only --diff-filter=ACMRD | grep -v -E '(\.md$|\.svg$|(^|/)\.gitignore$|^\.githooks/)')
+[ -z "$code" ] && exit 0
+if git cat-file -e HEAD:VERSION 2>/dev/null && \
+   [ "$(git show HEAD:VERSION)" = "$(git show :VERSION 2>/dev/null)" ]; then
+  echo "pre-commit: code changed but VERSION was not bumped. Run: python3 tools/bump_version.py [patch|minor]" >&2
+  exit 1
+fi
+python3 tools/bump_version.py --check || { echo "pre-commit: version copies differ (see above)" >&2; exit 1; }
+tests/run.sh >/dev/null || { echo "pre-commit: host tests fail (tests/run.sh)" >&2; exit 1; }

@@ -1,43 +1,75 @@
-# Configuration and fail-safe commissioning
+# Commissioning
 
-## Preserve existing safe defaults
+**Hard rule:** my rectifier's output must never exceed 48–49 V. The equipment on it has a 50 V
+absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](../AGENTS.md)).
 
-Project owner has already programmed safe non-volatile voltage and current fallback settings in their PSU. Their numeric values are unspecified: obtain from owner if needed, never invent or overwrite them. New builders must select fallback values suitable for their load and verify them independently before enabling remote writes.
+## How the rectifier behaves
 
-Two distinct stores: gateway NVS holds Wi-Fi settings, limits, calibration, desired/last acknowledged offline values and commissioning metadata; Huawei NV memory holds the actual independent offline fallback. Writing gateway NVS does not configure the PSU.
+- **Offline mode:** no controller is talking to it. It uses its stored (non-volatile) offline
+  voltage and current limit. It returns to offline about 60 s after the last CAN frame
+  (beyondlogic).
+- **Online mode:** a controller is talking to it. It uses the volatile online values. These start
+  from the offline values when it enters online mode, so polling alone does not change the
+  output. I measured this on my unit (results below).
+- The settings cannot be read back over CAN. The only readback is register 0x76 (current limit
+  in effect) and the measured output voltage.
 
-## Configuration interface
+## What the gateway does
 
-Provide a small authenticated local web configuration page backed by the API in [API.md](API.md). Initial access/provisioning may use USB serial; no open setup AP or universal default password. Explicit commissioning mode is disabled by default and time-limited, enabled locally (e.g. serial or physical confirmation). Separate sections:
-
-- Network: SSID, credentials, hostname; secrets never echoed/logged.
-- Operating limits: permitted online min/max voltage, current and power; current scaling factor and calibration verification.
-- Offline fallback: desired fallback voltage/current, last acknowledged values, verification state and date. Show unknown rather than implying readback if no proven NV query exists.
-- Actions: preserve existing settings / program fallback / test fallback / explicitly mark verified after physical measurement.
-- Runtime control is separate, volatile only.
-
-Persistent programming requires deliberate confirmation showing old known values (or unknown), new values, warning of effect after CAN timeout/power-cycle, and explicit local commissioning enablement. Validate both against limits and calibrated current factor. Send selectors 0x01 and 0x04, one at a time; require matching success ACK. Record each result separately; if either fails, report partial/unknown state and require manual reconciliation. No automatic retries, boot-time programming, periodic NV writes, factory resets or guessed rollback values. An ACK is not proof of persistence; mark unverified until bench test. Protect against flash wear. No write if user selects preserve existing; record user-provided settings as reported, not read back.
-
-## How to verify
-
-1. Use safe test load, independent meter and rated current measurement; avoid sensitive loads. Establish load-specific fallback voltage/current, and narrower allowed online ranges.
-2. Calibrate current scaling (factor 20 vs 30) with conservative independent protection and suitable load. Verify actual limit, not just decoded ACK.
-3. For an already configured PSU choose Preserve Existing; for a new unit use explicit Program Fallback (or the reference Linux utility with `-s`, noting it also sets online values). Confirm each ACK; no automatic write at startup.
-4. Set a distinguishable safe online test value in controlled commissioning mode. Initiate a controlled offline test: gateway must suspend **all CAN TX**, including polling, for longer than the observed timeout; use listen-only or disable controller if necessary to avoid traffic. Ensure no other controller is keeping the PSU online.
-5. Observe physical voltage and current limit under safe test conditions; confirm offline behavior and actual elapsed timeout (reference ~60 s, not guaranteed). Cycle PSU power safely and verify defaults again. Resume CAN read-only and confirm no automatic replay.
-6. Record measurements, timeout, model/serial if available locally, date, tester, and configured limits. Keep normal remote writes locked until verification is complete. If an offline parameter cannot be verified, show unverified. Local commissioning-only test writes are the narrowly bounded exception to the normal lock.
-
-## Failure policy
-
-| Event | Desired behavior |
+| Situation | Behaviour |
 |---|---|
-| Client/Wi-Fi loss | Proposed default: keep local CAN polling; hold last acknowledged online values; no new writes. Configurable alternative: release control after a supervised client lease expires. |
-| Explicit release / configured lease expires | Stop ALL CAN TX and allow rectifier fallback; don't send keepalives that defeat the timeout. No implicit rearm on reconnect. |
-| CAN disconnect / bus-off | Reject writes, flag stale telemetry, recover controller with bounded backoff; do not replay setpoints; remain released until explicit rearm if fallback was triggered. |
-| MCU reboot | Read-only startup; no persisted online replay or NV writes. If prior state unknown, do not claim a safe fallback occurred. Persist a release latch across reboot so intentional release is not defeated. |
-| PSU output loss | Gateway loses power if self-powered. No remote wake until independent auxiliary supply provided. |
-| Ambiguous write result | Report unknown outcome, require reconciliation before further writes. |
+| First boot (nothing stored) | Released: the CAN controller is listen-only and sends nothing, not even ACK bits |
+| Release (UI button or API) | Stops all CAN transmissions at once. Stored across reboots. The rectifier returns to offline after ~60 s |
+| Start polling (UI or API, confirmed) | Sends the telemetry request every second, plus info and E-label once. Never sends a setting |
+| Output above 48.8 V | Releases at once and latches an over-voltage trip (stored across reboots). Polling stays blocked until I clear the trip |
+| Settings change (UI or API, confirmed) | Writes offline, then the same online value; waits for each ACK. No retries; no answer = unknown outcome, further writes blocked until I acknowledge it |
+| Wi-Fi lost | Keeps polling on CAN, sends nothing else |
+| CAN lost / bus-off | Telemetry goes stale, writes are refused; the controller recovers by itself with backoff |
+| Gateway reboot | Restores the release latch and trip; never replays a setting |
+| Rectifier output off | The gateway is powered from it, so it is off too |
 
-Wi-Fi loss and CAN loss are not equivalent. A client lease is separate from network association or HTTP connection closure. Proposed default hold policy needs owner review before deployment; select fallback-on-lease-loss if required by load safety. For safety-critical use, independent hardware protection is necessary; software and stored defaults cannot guarantee a safe state.
+## First bring-up on a rectifier
 
-References: [Huawei modes of operation](https://www.beyondlogic.org/review-huawei-r4850g2-power-supply-53-5vdc-3kw/#modes_of_operation), [protocol](CAN-PROTOCOL.md).
+1. Flash the factory image ([DEVELOPMENT.md](DEVELOPMENT.md)). The gateway starts released.
+2. Open the UI and expand *CAN bus & diagnostics*. The rectifier's broadcasts must show up under
+   *IDs seen* (0x1001117E, 0x100011FE). If not, check wiring and CAN-H/L.
+3. Disconnect anything valuable from the rectifier output and put a meter on it.
+4. **Start polling.** Online mode starts at the stored offline voltage. A rectifier with factory
+   settings is at 53.5 V. Check the meter, and the output voltage in the UI.
+5. If the stored voltage is not 48.0 V, press **Write 48.00 V** (offline and online), then set the
+   current limit. Check that *In effect* matches and the meter reads about 48 V.
+6. Release, wait over 60 s, and check the meter again (offline mode). Power-cycle the mains and
+   check again.
+
+## My results (R4850G2 EN1MRC5G1A1, manufactured 2014-04-29)
+
+| Date | Test | Result |
+|---|---|---|
+| 2026-12-16 | Listen-only (v0.1.0) | Broadcasts seen. With nobody ACKing, the rectifier retransmits 0x1001117E continuously (~63/s) |
+| 2026-12-16 | First poll, nothing connected (v0.1.0) | Meter: 48.11 V (±0.08) before and after, polling or not. Online entry does not change the output |
+| 2026-12-16 | Current limit in effect (0x76) | Raw 1000 = 50.0 A |
+| 2026-12-16 | 0x82 read of the setting registers (v0.2.0) | Refused (status 0x21) for 01 00, 01 01, 01 03, 01 04 |
+| 2026-12-16 | Info / E-label (v0.2.0) | Nominal current 52 A, 65 operating hours, versions HW 256 / DC-DC 513 / PFC 513 |
+| 2026-12-16 | Settings via the UI (v0.2.1): 48.0 V and 40 A | All four writes acknowledged. 0x76 then read raw 800 = 40.0 A, matching. The gateway kept the acknowledged offline values across a reboot |
+| 2026-12-16 | Operating hours (0x0E) | Went from 65 to 66 during the session: a live counter |
+
+I stored my offline voltage of 48 V with r4850.c (`-s`) before this gateway existed. With those
+stored values, 0x76 reads 50.0 A.
+
+## Settings
+
+The settings card in the UI (and `POST /api/v1/settings`) has two controls:
+
+- **Current limit:** 0–62.5 A. It is sent as amps × 20, the factor r4850.c uses; I found it
+  accurate on my unit. The request is truncated, never rounded up.
+- **Write 48.00 V:** the only voltage the firmware can send. It is also the lowest offline voltage
+  the rectifier accepts. I use it to provision a new unit.
+
+Each write needs a confirmation in the UI. It sends offline first, then online, and shows each
+acknowledgement. Afterwards *In effect* (0x76) shows the new current limit with a ✓. The gateway
+remembers the acknowledged offline values in its own flash, because the rectifier can't be asked
+for them. Each write also writes the rectifier's non-volatile memory, so I change settings only
+occasionally.
+
+References: [beyondlogic: modes of operation](https://www.beyondlogic.org/review-huawei-r4850g2-power-supply-53-5vdc-3kw/#modes_of_operation),
+[protocol](CAN-PROTOCOL.md), [API](API.md).

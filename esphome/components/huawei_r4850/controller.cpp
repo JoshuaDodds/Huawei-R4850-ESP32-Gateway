@@ -1,0 +1,525 @@
+#include "controller.h"
+
+#include <cstring>
+
+namespace r4850 {
+
+using proto::Field;
+using proto::FrameKind;
+using proto::Setting;
+
+static constexpr uint32_t TX_SPACING_MS = 30;        // between two frames this gateway sends
+static constexpr uint32_t QUEUE_GIVE_UP_MS = 250;    // a command the driver keeps refusing is NOT_SENT
+static constexpr uint32_t INFO_RETRY_MS = 30000;
+static constexpr uint32_t ELABEL_RETRY_MS = 60000;
+static constexpr uint32_t INTEGRATE_MAX_GAP_MS = 5000;
+
+const char *can_state_str(CanState s) {
+  switch (s) {
+    case CanState::RELEASED: return "released";
+    case CanState::STARTING: return "starting";
+    case CanState::ONLINE: return "online";
+    case CanState::STALE: return "stale";
+    case CanState::BUS_OFF: return "bus_off";
+  }
+  return "unknown";
+}
+
+const char *cmd_state_str(CmdState s) {
+  switch (s) {
+    case CmdState::IDLE: return "idle";
+    case CmdState::QUEUED: return "queued";
+    case CmdState::SENT: return "sent";
+    case CmdState::OK: return "ok";
+    case CmdState::REJECTED: return "rejected";
+    case CmdState::TIMEOUT: return "timeout";
+    case CmdState::NOT_SENT: return "not_sent";
+    case CmdState::MISMATCH: return "mismatch";
+  }
+  return "unknown";
+}
+
+const char *submit_result_str(SubmitResult r) {
+  switch (r) {
+    case SubmitResult::ACCEPTED: return "accepted";
+    case SubmitResult::RELEASED: return "released";
+    case SubmitResult::TRIPPED: return "overvoltage_trip_latched";
+    case SubmitResult::CAN_NOT_READY: return "can_not_ready";
+    case SubmitResult::BUSY: return "busy";
+    case SubmitResult::UNRESOLVED: return "unresolved_command";
+    case SubmitResult::RATE_LIMITED: return "rate_limited";
+    case SubmitResult::INVALID_VALUE: return "invalid_value";
+  }
+  return "error";
+}
+
+static constexpr Field ESSENTIAL[] = {Field::OUTPUT_VOLTAGE, Field::OUTPUT_CURRENT, Field::INPUT_VOLTAGE};
+static constexpr uint8_t PROBE_REGS[Controller::PROBE_COUNT] = {0x00, 0x01, 0x03, 0x04};
+
+bool elabel_value(const ELabel &e, const char *key, char *out, size_t out_size) {
+  if (out_size == 0)
+    return false;
+  const size_t klen = std::strlen(key);
+  const char *p = e.text;
+  const char *end = e.text + e.len;
+  while (p < end) {
+    const char *eol = p;
+    while (eol < end && *eol != '\r' && *eol != '\n')
+      eol++;
+    if (size_t(eol - p) > klen && std::strncmp(p, key, klen) == 0 && p[klen] == '=') {
+      size_t n = size_t(eol - (p + klen + 1));
+      if (n >= out_size)
+        n = out_size - 1;
+      std::memcpy(out, p + klen + 1, n);
+      out[n] = '\0';
+      return true;
+    }
+    p = eol;
+    while (p < end && (*p == '\r' || *p == '\n'))
+      p++;
+  }
+  return false;
+}
+
+Controller::Controller(ControllerConfig cfg, SendFn send) : cfg_(cfg), send_fn_(std::move(send)) {
+  for (size_t i = 0; i < PROBE_COUNT; i++)
+    probes_[i].reg = PROBE_REGS[i];
+}
+
+// ---------------------------------------------------------------- release / trip
+bool Controller::set_released(bool released, uint32_t now) {
+  if (!released && ov_tripped_)
+    return false;  // over-voltage trip latched: no rearm until it is cleared
+  if (released == released_)
+    return true;
+  released_ = released;
+  if (released) {
+    if (cmd_.state == CmdState::QUEUED) {
+      cmd_.state = CmdState::NOT_SENT;
+      cmd_.done_at = now;
+    }
+    // Without CAN traffic the rectifier returns to its offline values (~60 s): the online values
+    // set from here are no longer in effect.
+    known_[proto::setting_index(Setting::ONLINE_VOLTAGE)].known = false;
+    known_[proto::setting_index(Setting::ONLINE_CURRENT)].known = false;
+  } else {
+    poll_started_ = false;  // poll on the next loop() pass
+    polling_since_ = now;
+  }
+  return true;
+}
+
+void Controller::restore_overvoltage_trip(bool tripped, double value) {
+  ov_tripped_ = tripped;
+  ov_trip_value_ = value;
+  if (tripped)
+    released_ = true;
+}
+
+bool Controller::clear_overvoltage_trip() {
+  if (!released_)
+    return false;
+  ov_tripped_ = false;
+  return true;
+}
+
+// ---------------------------------------------------------------- TX scheduling
+bool Controller::send_(const proto::Frame &f, uint32_t now) {
+  last_tx_at_ = now;
+  return send_fn_ && send_fn_(f);
+}
+
+void Controller::loop(uint32_t now) {
+  if (cmd_.state == CmdState::SENT && uint32_t(now - cmd_.sent_at) > cfg_.ack_timeout_ms) {
+    cmd_.state = CmdState::TIMEOUT;  // outcome unknown: never retried
+    cmd_.done_at = now;
+  }
+  if (released_)
+    return;  // no transmissions of any kind while released
+  if (poll_started_ && uint32_t(now - last_tx_at_) < TX_SPACING_MS)
+    return;
+
+  // 1. a queued setting command
+  if (cmd_.state == CmdState::QUEUED) {
+    if (send_(cmd_.frame, now)) {
+      cmd_.state = CmdState::SENT;
+      cmd_.sent_at = now;
+      counters_.commands_sent++;
+    } else if (uint32_t(now - cmd_.queued_at) > QUEUE_GIVE_UP_MS) {
+      cmd_.state = CmdState::NOT_SENT;  // definitely not on the bus
+      cmd_.done_at = now;
+    }
+    return;
+  }
+
+  // 2. telemetry poll
+  if (!poll_started_ || uint32_t(now - last_poll_at_) >= cfg_.poll_interval_ms) {
+    poll_started_ = true;
+    last_poll_at_ = now;
+    if (send_(proto::make_poll(), now))
+      counters_.polls_sent++;
+    else
+      counters_.poll_failures++;
+    return;
+  }
+
+  // 3. one-off reads, only while the rectifier answers
+  if (!telemetry_valid(now))
+    return;
+  if (!info_.complete && (!info_req_sent_ || uint32_t(now - info_req_at_) > INFO_RETRY_MS)) {
+    info_req_sent_ = true;
+    info_req_at_ = now;
+    if (send_(proto::make_info_request(), now))
+      counters_.reads_sent++;
+    return;
+  }
+  if (info_.complete && !elabel_.complete && (!elabel_req_sent_ || uint32_t(now - elabel_req_at_) > ELABEL_RETRY_MS)) {
+    elabel_req_sent_ = true;
+    elabel_req_at_ = now;
+    if (send_(proto::make_elabel_request(), now))
+      counters_.reads_sent++;
+    return;
+  }
+  for (auto &p : probes_) {
+    if (p.pending) {
+      p.pending = false;
+      p.sent = true;
+      if (send_(proto::make_get_request(p.reg), now))
+        counters_.reads_sent++;
+      return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- settings
+SubmitResult Controller::submit(Setting s, double value, uint32_t now, uint32_t *seq_out,
+                                proto::EncodeError *enc_out) {
+  if (released_)
+    return SubmitResult::RELEASED;
+  if (ov_tripped_)
+    return SubmitResult::TRIPPED;
+  if (bus_off_ || !telemetry_valid(now))
+    return SubmitResult::CAN_NOT_READY;
+  if (!cmd_finished(cmd_.state))
+    return SubmitResult::BUSY;
+  if (unresolved())
+    return SubmitResult::UNRESOLVED;
+  if (cmd_.seq != 0 && uint32_t(now - cmd_.done_at) < cfg_.command_gap_ms)
+    return SubmitResult::RATE_LIMITED;
+  proto::Frame f;
+  uint16_t raw = 0;
+  const proto::EncodeError e = proto::encode_setting(s, value, &f, &raw);
+  if (enc_out != nullptr)
+    *enc_out = e;
+  if (e != proto::EncodeError::OK)
+    return SubmitResult::INVALID_VALUE;
+  cmd_ = Command{};
+  cmd_.seq = next_seq_++;
+  cmd_.setting = s;
+  cmd_.requested = value;
+  cmd_.raw = raw;
+  cmd_.state = CmdState::QUEUED;
+  cmd_.queued_at = now;
+  cmd_.frame = f;
+  if (seq_out != nullptr)
+    *seq_out = cmd_.seq;
+  return SubmitResult::ACCEPTED;
+}
+
+bool Controller::clear_unresolved() {
+  if (!unresolved())
+    return false;
+  cmd_.cleared = true;
+  return true;
+}
+
+void Controller::request_probe() {
+  for (auto &p : probes_) {
+    const uint8_t reg = p.reg;
+    p = Probe{};
+    p.reg = reg;
+    p.pending = true;
+  }
+}
+
+void Controller::restore_known(Setting s, uint16_t raw, double value) {
+  auto &k = known_[proto::setting_index(s)];
+  k.known = true;
+  k.raw = raw;
+  k.value = value;
+  k.at = 0;
+  k.from_this_boot = false;
+}
+
+void Controller::on_ack_(const proto::Frame &f, uint32_t now) {
+  counters_.acks_rx++;
+  proto::Ack a;
+  if (!proto::decode_ack(f, &a))
+    return;
+  const bool waiting = cmd_.state == CmdState::SENT || (cmd_.state == CmdState::TIMEOUT && !cmd_.cleared);
+  if (!waiting || a.selector != uint8_t(cmd_.setting)) {
+    counters_.stray_acks++;
+    return;
+  }
+  const bool was_timeout = cmd_.state == CmdState::TIMEOUT;
+  cmd_.ack_status = a.status;
+  cmd_.ack_raw = a.raw;
+  cmd_.done_at = now;
+  if (proto::ack_matches(a, cmd_.setting, cmd_.raw)) {
+    cmd_.state = CmdState::OK;
+    cmd_.late = was_timeout;
+    auto &k = known_[proto::setting_index(cmd_.setting)];
+    k.known = true;
+    k.raw = cmd_.raw;
+    k.value = proto::setting_value(cmd_.setting, cmd_.raw);
+    k.at = now;
+    k.from_this_boot = true;
+    if (proto::is_offline(cmd_.setting))
+      offline_event_ = true;
+  } else if (a.error) {
+    cmd_.state = CmdState::REJECTED;  // the rectifier refused it: nothing changed
+  } else {
+    cmd_.state = CmdState::MISMATCH;  // success with a different value: unknown, needs clearing
+  }
+}
+
+// ---------------------------------------------------------------- RX
+void Controller::note_id_(const proto::Frame &f, uint32_t now) {
+  IdStat *slot = nullptr;
+  for (size_t i = 0; i < id_count_; i++) {
+    if (ids_[i].id == f.id) {
+      slot = &ids_[i];
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    if (id_count_ < MAX_IDS) {
+      slot = &ids_[id_count_++];
+    } else {
+      slot = &ids_[0];  // table full: reuse the least recently seen entry
+      for (size_t i = 1; i < id_count_; i++)
+        if (int32_t(ids_[i].last_at - slot->last_at) < 0)
+          slot = &ids_[i];
+    }
+    *slot = IdStat{};
+    slot->id = f.id;
+  }
+  slot->count++;
+  slot->last_at = now;
+  std::memcpy(slot->data, f.data, sizeof(slot->data));
+}
+
+void Controller::integrate_(uint32_t now) {
+  if (!fresh(Field::OUTPUT_CURRENT, now) || !fresh(Field::OUTPUT_POWER, now)) {
+    integ_started_ = false;
+    return;
+  }
+  if (integ_started_) {
+    const uint32_t dt = uint32_t(now - integ_at_);
+    if (dt <= INTEGRATE_MAX_GAP_MS) {
+      const double a = proto::field_value(Field::OUTPUT_CURRENT, fields_[size_t(Field::OUTPUT_CURRENT)].raw);
+      const double w = proto::field_value(Field::OUTPUT_POWER, fields_[size_t(Field::OUTPUT_POWER)].raw);
+      ah_ += a * double(dt) / 3.6e6;
+      wh_ += w * double(dt) / 3.6e6;
+    }
+  }
+  integ_started_ = true;
+  integ_at_ = now;
+}
+
+void Controller::on_frame(const proto::Frame &f, uint32_t now) {
+  counters_.frames_rx++;
+  const FrameKind kind = proto::classify(f);
+  if (kind == FrameKind::INVALID) {
+    counters_.invalid_frames++;
+    return;
+  }
+  note_id_(f, now);
+  switch (kind) {
+    case FrameKind::TELEMETRY: {
+      Field field;
+      uint32_t raw;
+      if (!proto::decode_telemetry(f, &field, &raw)) {
+        counters_.unknown_fields++;
+        break;
+      }
+      counters_.telemetry_frames++;
+      auto &s = fields_[size_t(field)];
+      s.seen = true;
+      s.raw = raw;
+      s.at = now;
+      if (field == Field::OUTPUT_VOLTAGE) {
+        const double v = proto::field_value(field, raw);
+        if (v > proto::OVERVOLTAGE_TRIP_V && !ov_tripped_) {
+          // Stop every transmission now and latch. With no CAN traffic the rectifier falls back
+          // to its stored offline values (~60 s).
+          set_released(true, now);
+          ov_tripped_ = true;
+          ov_trip_value_ = v;
+          trip_event_ = true;
+          counters_.overvoltage_trips++;
+        }
+      }
+      break;
+    }
+    case FrameKind::TELEMETRY_END: {
+      uint64_t bits;
+      if (proto::decode_status_bits(f, &bits)) {
+        status_bits_ = bits;
+        status_bits_seen_ = true;
+      }
+      integrate_(now);
+      break;
+    }
+    case FrameKind::INFO: {
+      proto::InfoPart p;
+      if (proto::decode_info(f, &p)) {
+        info_.any = true;
+        switch (p.reg) {
+          case 1: {
+            const double n = proto::nominal_current_a(p);
+            if (n >= 10.0 && n <= 200.0) {
+              info_.nominal_a = n;
+              info_.has_nominal = true;
+            }
+            break;
+          }
+          case 2:
+            std::memcpy(info_.serial, p.bytes, 6);
+            info_.has_serial = true;
+            break;
+          case 3:
+          case 4:
+            for (int i = 0; i < 6; i++) {
+              const char c = char(p.bytes[i]);
+              info_.barcode[(p.reg - 3) * 6 + i] = (c >= 0x20 && c < 0x7F) ? c : '?';
+            }
+            break;
+          case 5:
+            info_.hw_version = proto::be16(&p.bytes[0]);
+            info_.dcdc_version = proto::be16(&p.bytes[2]);
+            info_.pfc_version = proto::be16(&p.bytes[4]);
+            info_.has_versions = true;
+            break;
+          case 6:
+            info_.slot_top = p.bytes[0];
+            info_.slot_bottom = p.bytes[1];
+            info_.has_slot = true;
+            break;
+          default:
+            break;
+        }
+        if (proto::is_last_part(f))
+          info_.complete = true;
+      }
+      break;
+    }
+    case FrameKind::ELABEL: {
+      uint16_t part;
+      const uint8_t *text;
+      if (proto::decode_elabel(f, &part, &text) && !elabel_.complete) {
+        const size_t off = size_t(part - 1) * 6;
+        for (size_t i = 0; i < 6; i++) {
+          if (off + i >= ELABEL_MAX) {
+            elabel_.overflow = true;
+            break;
+          }
+          const char c = char(text[i]);
+          if (c == '\0')
+            break;
+          elabel_.text[off + i] = (c == '\r' || c == '\n' || (c >= 0x20 && c < 0x7F)) ? c : '?';
+          if (off + i + 1 > elabel_.len)
+            elabel_.len = off + i + 1;
+        }
+        if (proto::is_last_part(f)) {
+          for (size_t i = 0; i < elabel_.len; i++)
+            if (elabel_.text[i] == '\0')
+              elabel_.text[i] = '?';  // a lost part
+          elabel_.text[elabel_.len] = '\0';
+          elabel_.complete = true;
+        }
+      }
+      break;
+    }
+    case FrameKind::GET_RESP: {
+      proto::GetResp g;
+      if (proto::decode_get(f, &g)) {
+        for (auto &p : probes_) {
+          if (p.reg == g.reg && p.sent) {
+            p.answered = true;
+            p.status = g.status;
+            std::memcpy(p.value, g.value, 6);
+          }
+        }
+      }
+      break;
+    }
+    case FrameKind::SET_ACK:
+      on_ack_(f, now);
+      break;
+    case FrameKind::CURRENT_SAMPLE: {
+      counters_.unsolicited_rx++;
+      proto::CurrentSample cs;
+      if (proto::decode_current_sample(f, &cs)) {
+        ready_seen_ = true;
+        ready_ = cs.ready;
+        load_raw_ = cs.load_raw;
+      }
+      break;
+    }
+    case FrameKind::STATUS:
+      counters_.unsolicited_rx++;
+      break;
+    case FrameKind::OWN_TX_ID:
+      counters_.foreign_tx_ids++;
+      return;  // not from the rectifier
+    case FrameKind::UNKNOWN_ID:
+    default:
+      counters_.unknown_ids++;
+      break;
+  }
+  any_rx_ = true;
+  last_rx_at_ = now;
+}
+
+// ---------------------------------------------------------------- state
+bool Controller::fresh(Field f, uint32_t now) const {
+  const auto &s = fields_[size_t(f)];
+  return s.seen && uint32_t(now - s.at) <= cfg_.stale_ms;
+}
+
+bool Controller::telemetry_valid(uint32_t now) const {
+  if (released_)
+    return false;
+  for (Field f : ESSENTIAL)
+    if (!fresh(f, now))
+      return false;
+  return true;
+}
+
+int64_t Controller::telemetry_age_ms(uint32_t now) const {
+  uint32_t oldest = 0;
+  for (Field f : ESSENTIAL) {
+    const auto &s = fields_[size_t(f)];
+    if (!s.seen)
+      return -1;
+    const uint32_t age = uint32_t(now - s.at);
+    if (age > oldest)
+      oldest = age;
+  }
+  return int64_t(oldest);
+}
+
+CanState Controller::state(uint32_t now) const {
+  if (released_)
+    return CanState::RELEASED;
+  if (bus_off_)
+    return CanState::BUS_OFF;
+  if (telemetry_valid(now))
+    return CanState::ONLINE;
+  if (uint32_t(now - polling_since_) <= cfg_.stale_ms)
+    return CanState::STARTING;
+  return CanState::STALE;
+}
+
+}  // namespace r4850

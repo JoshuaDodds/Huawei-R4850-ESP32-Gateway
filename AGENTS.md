@@ -1,13 +1,36 @@
-# Coding agent instructions
+# Rules for coding agents
 
-Read README and docs/HARDWARE.md, CAN-PROTOCOL.md, COMMISSIONING.md, API.md and IMPLEMENTATION-PLAN.md before implementation. They define the initial design baseline, not proven firmware.
+## HARD RULE: 48 V cap
 
-Start with M0/M1 in the implementation plan. Work in reviewable increments. Use the existing repository license and preserve attribution of reused GPL code. Verify other source licenses before reuse. No code has yet been imported.
+My rectifier powers very expensive equipment with a **50 V absolute maximum input**. The output
+must **never** exceed 48–49 V. My stored (offline) voltage is 48 V. Check every change against
+this before writing, building or flashing:
 
-- Target the Waveshare ESP32-C5 N16R8, not original ESP32; use supported native TWAI API and classical extended 125 kbit/s frames. GPIO4/5 proposed and configurable.
-- Keep pure protocol logic, transport, service, network and configuration separate. Use fake transport and host tests; document exact build/test commands and actual outcomes.
-- The owner's Huawei already has safe non-volatile fallback values. **Do not overwrite them automatically or choose values for the owner.** New users need an explicit preserve/program/test/verify setup flow. No NVM writes at startup, periodic NV writes, automatic setpoint replay or raw CAN endpoint.
-- Block normal write commands until limits, calibration and fallback verification are established. Commissioning test writes require local enable and independent bench protection. Treat timeouts as unknown outcomes, not successful writes. No blind retries.
-- Distinguish Wi-Fi loss, CAN loss, deliberate release and PSU power loss. Deliberate release must actually stop all CAN transmissions; no hidden keepalive. Preserve release latch and require explicit rearm. Do not claim software alone ensures load safety.
-- Do not commit credentials, private deployment data or fabricated test results. Confirm source/datasheet details and flag unresolved hardware assumptions. Never send live CAN commands or perform a hardware test unless owner explicitly directs and provides safe test environment.
-- Prefer simple, maintainable implementation. Defer OTA, MQTT, CAN-FD, multi-rectifier addressing and advanced UI until core acceptance criteria are met.
+- `proto::HARD_MAX_VOLTAGE_V` (48.0 V) is a compile-time ceiling in `encode_setting()`, covering
+  online **and** offline voltage. Never raise it, never make it configurable, never add a path
+  around `encode_setting()`.
+- Settings are written only on an explicit, confirmed request from me (UI or API), and always as
+  a pair: offline first, then the same online value. Never at startup, periodically, or as a
+  replay. The only voltage that can be written is 48.0 V.
+- Never write OVP (01 02) or any register other than 01 00, 01 01, 01 03 and 01 04.
+- Current is raw = A × 20 (r4850.c). I verified it on my unit, and it is the conservative choice.
+  Do not change the factor without asking me.
+- Online mode starts from the stored offline values. I measured this on my unit (48.11 V before
+  and after). A rectifier with factory settings starts online at 53.5 V.
+- The over-voltage trip (48.8 V) is a last line of defence, not protection.
+- If unsure whether something could raise the voltage: stop and ask me.
+
+## How the project works
+
+- ESPHome 2026.12.0 plus the local `huawei_r4850` component ([DEVELOPMENT.md](docs/DEVELOPMENT.md)).
+- Pure logic lives in `protocol.h`, `controller.*` and `json_body.h`, host-tested by
+  `tests/run.sh`. Keep the transport, the service logic and the ESPHome glue separate.
+- Bump the version on every code change (`python3 tools/bump_version.py`). Keep docs current
+  with the code: no plans or guesses, only what exists and what was measured.
+- Release must stop every CAN transmission (listen-only, no keepalive), and the latch persists
+  until an explicit rearm. A timeout is an unknown outcome, never a success. No blind retries.
+  No raw CAN endpoint.
+- Never commit secrets (`esphome/secrets.yaml`, `firmware/`). Never publish firmware images:
+  they contain the passwords.
+- Never send CAN commands or run a hardware test on my rectifier unless I ask for it.
+- No Co-Authored-By lines or any AI attribution in commits, PRs, releases or files.
