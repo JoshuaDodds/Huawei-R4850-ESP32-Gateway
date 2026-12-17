@@ -1007,6 +1007,22 @@ static void test_standby_refusals_and_outcomes() {
   }
 }
 
+void test_host_allowed() {
+  using r4850::host_allowed;
+  CHECK(host_allowed(""));
+  CHECK(host_allowed("192.168.1.10"));
+  CHECK(host_allowed("192.168.1.10:80"));
+  CHECK(host_allowed("[fe80::1]:80"));
+  CHECK(host_allowed("huawei-gateway.local"));
+  CHECK(host_allowed("Huawei-Gateway.LOCAL."));
+  CHECK(host_allowed("huawei-gateway.local:80"));
+  CHECK(host_allowed("huawei-gateway"));
+  CHECK(!host_allowed("evil.example.com"));
+  CHECK(!host_allowed("evil.example.com:80"));
+  CHECK(!host_allowed("x.local.example.com"));
+  CHECK(!host_allowed(":80"));
+}
+
 int main() {
   test_hard_voltage_cap();
   test_overvoltage_trip();
@@ -1038,6 +1054,7 @@ int main() {
   test_info_elabel_reads();
   test_energy();
   test_flat_json();
+  test_host_allowed();
   test_startup_holdoff();
   test_startup_holdoff_tracked_while_released();
   test_holdoff_disabled_by_default();

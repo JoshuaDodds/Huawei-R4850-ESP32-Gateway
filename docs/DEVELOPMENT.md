@@ -54,7 +54,7 @@ git config core.hooksPath .githooks                     # version-bump + host-te
 ./build.sh logs [HOST]  # follow the device log over Wi-Fi
 ```
 
-`firmware/` is git-ignored: the images contain the Wi-Fi, OTA, API and web passwords.
+`firmware/` is git-ignored: the images contain the Wi-Fi, OTA and API passwords.
 
 ## First flash (factory image, USB)
 
@@ -66,8 +66,7 @@ git config core.hooksPath .githooks                     # version-bump + host-te
 4. After the reboot the gateway joins the Wi-Fi from `secrets.yaml`. If it can't, it starts the
    hotspot `Huawei-Gateway` (password `ap_password`) after 60 s, with a captive portal for new
    Wi-Fi credentials.
-5. Open `http://huawei-gateway.local/` (or its IP) and log in with `web_username` /
-   `web_password`. On first boot the gateway is released: see [COMMISSIONING.md](COMMISSIONING.md).
+5. Open `http://huawei-gateway.local/` (or its IP). There is no login. On first boot the gateway is released: see [COMMISSIONING.md](COMMISSIONING.md).
 
 ## Updates
 

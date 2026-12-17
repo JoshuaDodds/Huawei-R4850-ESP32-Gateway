@@ -973,6 +973,12 @@ void HuaweiR4850::handleRequest(AsyncWebServerRequest *request) {
   body.swap(body_);  // consume (empty for GET and form posts)
   const bool too_large = body_too_large_;
   body_too_large_ = false;
+  if (post) {
+    const auto host = request->get_header("Host");
+    if (host.has_value() && !::r4850::host_allowed(host.value()))
+      return send_error(request, 403, "host_not_allowed",
+                        "POST needs the gateway's IP address or .local name in the Host header");
+  }
 
   if (url == "/api/v1/telemetry") {
     if (!get)

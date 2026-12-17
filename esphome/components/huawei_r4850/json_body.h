@@ -166,4 +166,28 @@ class FlatJson {
   size_t n_{0};
 };
 
+// Host header check for POST requests (there is no login). Allowed: no Host, an IPv4 or [IPv6]
+// literal, a ".local" name, or a name without a dot, each with an optional port. Anything else
+// (a public domain) is refused: a DNS-rebinding page uses its own domain, which passes the
+// origin check.
+inline bool host_allowed(const std::string &host) {
+  if (host.empty() || host[0] == '[')
+    return true;
+  std::string h = host.substr(0, host.find(':'));
+  for (char &c : h)
+    if (c >= 'A' && c <= 'Z')
+      c = char(c - 'A' + 'a');
+  if (!h.empty() && h.back() == '.')
+    h.pop_back();
+  if (h.empty())
+    return false;
+  bool ipv4 = true;
+  for (char c : h)
+    if (!((c >= '0' && c <= '9') || c == '.'))
+      ipv4 = false;
+  if (ipv4 || h.find('.') == std::string::npos)
+    return true;
+  return h.size() > 6 && h.compare(h.size() - 6, 6, ".local") == 0;
+}
+
 }  // namespace r4850
