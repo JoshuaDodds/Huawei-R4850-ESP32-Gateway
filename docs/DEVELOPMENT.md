@@ -13,7 +13,7 @@ esphome/huawei-gateway.yaml      device config: board, pins, Wi-Fi, OTA, web ser
 esphome/secrets.example.yaml     template; copy to esphome/secrets.yaml (git-ignored)
 esphome/components/huawei_r4850/
   protocol.h                     pure codec: IDs, frame validation, telemetry, info, settings encode (48.0 V cap), ACK
-  controller.h/.cpp              pure service: polling, reads, settings and power commands, hold-off, trip, counters
+  controller.h/.cpp              pure service: polling, reads, settings and power commands, hold-off, over-voltage protection, counters
   json_body.h                    pure parser for the flat JSON request bodies
   twai_transport.h/.cpp          ESP-IDF 6.1 TWAI node API (esp_twai.h): ISR -> queue, listen-only / normal, bus-off recovery
   huawei_r4850.h/.cpp            ESPHome glue: mutex, flash preferences, entities, REST API

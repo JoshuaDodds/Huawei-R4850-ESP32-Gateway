@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.7.0";
+const UI_VERSION = "0.8.0";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -366,8 +366,8 @@ function confirmDlg(opts) {
 
 // ---------------------------------------------------------------- render
 const STATE = {
-  tripped: ["Tripped", "bad"], holdoff: ["Waiting", "info"], starting: ["Starting", "info"], online: ["Online", "ok"],
-  stale: ["Stale", "warn"], bus_off: ["Bus-off", "bad"], trip: ["OV TRIP", "bad"],
+  silent: ["Silent", "bad"], holdoff: ["Waiting", "info"], starting: ["Starting", "info"], online: ["Online", "ok"],
+  stale: ["Stale", "warn"], bus_off: ["Bus-off", "bad"], ov: ["OVER-VOLTAGE", "bad"],
   offline: ["No connection", "bad"], error: ["API error", "bad"],
 };
 function setState(key, why = "") {
@@ -389,26 +389,38 @@ function stateWhy(can) {
   }[can.state] || "";
 }
 
-// The control card appears for a latched over-voltage trip, and for the over-voltage
-// correction (running, or done this boot until dismissed).
+// The control card appears while the over-voltage protection acts, and after it this boot
+// (a correction until dismissed).
 let ctlKey = "", fixDismissed = false;
 function renderControl(st) {
-  const c = st.control, oc = c.overvoltage_correction || {};
-  let key = "", cls = "", msg = "", btn = "";
-  if (c.overvoltage_trip) {
-    key = "trip";
-    msg = `<b>⚠ Over-voltage trip: output read ${fmt(c.overvoltage_trip_v, 2)} V (trip above ${fmt(c.overvoltage_trip_threshold_v, 1)} V)</b>
-      <span>${oc.state === "failed" ? "Writing 48.0 V did not bring the output down, so the gateway" : "The gateway"} stopped all CAN transmissions; the rectifier returns to its offline values. Check the output with a meter and find the cause before clearing.</span>`;
-    btn = `<button class="act stop" id="b-clear">Clear trip</button>`;
-  } else if (oc.state === "running") {
-    key = "fix"; cls = "fix";
-    msg = `<b>⚠ Over-voltage: output read ${fmt(oc.detected_v, 2)} V</b>
-      <span>Writing 48.0 V offline and online, then waiting for the output to fall to ${fmt(oc.verify_v, 1)} V or less.</span>`;
-  } else if (oc.state === "done" && !fixDismissed) {
-    key = "fixed"; cls = "fixed";
-    msg = `<b>Over-voltage corrected (${fmt(oc.detected_v, 2)} V, ${fmtAge(oc.age_s * 1000)} ago)</b>
-      <span>48.0 V was written offline and online, and the output came down. Check the meter before connecting anything.</span>`;
-    btn = `<button class="act ghost" id="b-dismiss">Dismiss</button>`;
+  const ov = st.control.overvoltage || {};
+  const at = `${fmt(ov.detected_v, 2)} V, ${fmtAge((ov.age_s ?? 0) * 1000)} ago`;
+  const off = "Disconnect anything on the output, switch the rectifier off at the mains for about 30 s, then check this page before connecting anything again.";
+  let key = ov.state, cls = "", msg = "", btn = "";
+  switch (ov.state) {
+    case "correcting":
+      cls = "fix";
+      msg = `<b>⚠ Over-voltage: output read ${fmt(ov.detected_v, 2)} V</b>
+        <span>Writing 48.0 V online, then offline. If the output is not at ${fmt(ov.verify_v, 1)} V or less within ${(ov.window_ms ?? 3000) / 1000} s, the rectifier is powered off.</span>`;
+      break;
+    case "corrected":
+      if (fixDismissed) { key = ""; break; }
+      cls = "fixed";
+      msg = `<b>Over-voltage corrected (${at})</b>
+        <span>48.0 V was written online and offline, and the output came down. Check the meter before connecting anything.</span>`;
+      btn = `<button class="act ghost" id="b-dismiss">Dismiss</button>`;
+      break;
+    case "shutting_down":
+    case "shut_down":
+      msg = `<b>⚠ Over-voltage power off (${at})</b>
+        <span>The output could not be brought down to 48 V, so the gateway powered the rectifier off (red LED). ${off}</span>`;
+      break;
+    case "failed":
+      msg = `<b>⚠ Over-voltage: power off failed (${at})</b>
+        <span>The rectifier did not acknowledge the power off, or its output did not fall. The gateway now sends nothing on CAN. ${off}</span>`;
+      break;
+    default:
+      key = "";
   }
   $("ctl").hidden = !key;
   if (!key) { ctlKey = ""; return; }
@@ -417,7 +429,6 @@ function renderControl(st) {
   if (ctlKey !== key) {
     ctlKey = key;
     $("ctl-btn").innerHTML = btn;
-    $("b-clear")?.addEventListener("click", doClearTrip);
     $("b-dismiss")?.addEventListener("click", () => { fixDismissed = true; $("ctl").hidden = true; ctlKey = ""; });
   }
 }
@@ -433,7 +444,7 @@ function renderPower(st) {
   b.textContent = on ? "Power on" : "Power off";
   b.className = `pill btn pwr${on ? " on" : ""}`;
   b.dataset.on = on ? "1" : "";
-  b.disabled = powerBusy || c.overvoltage_trip || !(on || can.state === "online");
+  b.disabled = powerBusy || c.state !== "polling" || !(on || can.state === "online");
   b.title = b.disabled && !powerBusy ? "Needs live telemetry" : on ? "Switch the rectifier output back on" : "Switch the rectifier output off";
 }
 
@@ -448,7 +459,7 @@ function renderTelemetry(t, st) {
     setText(`t-${k}`, fmt(v, d), !ok(v));
   }
   const vo = $("t-output_voltage_v"), v = t?.output_voltage_v;
-  const vmax = st?.control.voltage_hard_max_v ?? 48, vtrip = st?.control.overvoltage_trip_threshold_v ?? 48.8;
+  const vmax = st?.control.voltage_hard_max_v ?? 48, vtrip = st?.control.overvoltage?.threshold_v ?? 48.8;
   vo.classList.toggle("over", ok(v) && v > vtrip);
   vo.classList.toggle("high", ok(v) && v > vmax + 0.25 && v <= vtrip);
   setText("t-age", t && ok(t.age_ms) ? fmtAge(t.age_ms) : "—", !(t && ok(t.age_ms)));
@@ -573,7 +584,8 @@ async function refresh() {
   try {
     const [st, t, s] = await Promise.all([api("/api/v1/status"), api("/api/v1/telemetry"), api("/api/v1/settings")]);
     lastStatus = st;
-    setState(st.control.overvoltage_trip ? "trip" : st.can.state, stateWhy(st.can));
+    const ovs = st.control.overvoltage?.state;
+    setState(ovs && ovs !== "idle" && ovs !== "corrected" ? "ov" : st.can.state, stateWhy(st.can));
     renderControl(st);
     renderPower(st);
     renderTelemetry(t, st);
@@ -684,15 +696,6 @@ async function doPower() {
   } finally {
     powerBusy = false;
   }
-}
-
-async function doClearTrip() {
-  const okd = await confirmDlg({
-    title: "Clear the over-voltage trip?",
-    body: "<p>Polling resumes at once. If the output still reads above 48.8 V it trips again.</p>", ok: "Clear trip", okClass: "stop",
-  });
-  if (!okd) return;
-  try { await post("/api/v1/control/clear-trip", { confirm: true }); } catch (e) { toast(`Not cleared: ${e.message}`, "bad"); }
 }
 
 buildPage();

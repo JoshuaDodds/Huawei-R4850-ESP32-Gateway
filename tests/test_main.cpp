@@ -460,59 +460,6 @@ static Frame vout_frame(double v) {
   return frame(ID_TELEMETRY, {0x01, 0x75, 0, 0, uint8_t(raw >> 24), uint8_t(raw >> 16), uint8_t(raw >> 8), uint8_t(raw)});
 }
 
-static void test_overvoltage_trip() {
-  FakeBus bus;
-  Controller c({1000, 3000}, bus.fn());
-  c.set_released(false, 0);
-  c.loop(0);
-  c.on_frame(vout_frame(48.0), 10);
-  c.on_frame(vout_frame(48.8), 20);  // at the threshold: no trip
-  CHECK(!c.overvoltage_tripped() && !c.released());
-  c.on_frame(vout_frame(48.85), 30);  // above: trip
-  CHECK(c.overvoltage_tripped());
-  CHECK(c.released());
-  CHECK(c.take_trip_event());
-  CHECK(!c.take_trip_event());  // reported once
-  CHECK(c.counters().overvoltage_trips == 1);
-  CHECK_NEAR(c.overvoltage_trip_value(), 48.85, 1e-3);
-  CHECK(c.state(40) == CanState::RELEASED);
-  const size_t sent = bus.sent.size();
-  for (uint32_t t = 40; t < 200000; t += 100)
-    c.loop(t);
-  CHECK(bus.sent.size() == sent);          // nothing transmitted after the trip
-  CHECK(!c.set_released(false, 200000));   // rearm refused while latched
-  CHECK(c.released());
-  c.loop(200000);
-  CHECK(bus.sent.size() == sent);
-  CHECK(c.clear_overvoltage_trip());       // explicit clear, while released
-  CHECK(!c.overvoltage_tripped() && c.released());  // clearing does not rearm
-  CHECK(c.set_released(false, 200100));
-  c.loop(200100);
-  CHECK(bus.sent.size() == sent + 1 && bus.sent.back().id == ID_POLL);
-  CHECK(!c.clear_overvoltage_trip());      // refused while polling
-}
-
-static void test_overvoltage_seen_while_released() {
-  FakeBus bus;
-  Controller c({1000, 3000}, bus.fn());
-  c.on_frame(vout_frame(53.5), 10);  // another controller polled it: we only listen
-  CHECK(c.overvoltage_tripped());
-  CHECK(!c.set_released(false, 20));
-  CHECK(bus.sent.empty());
-}
-
-static void test_overvoltage_restore() {
-  FakeBus bus;
-  Controller c({1000, 3000}, bus.fn());
-  c.restore_overvoltage_trip(true, 50.1);
-  CHECK(c.released() && c.overvoltage_tripped());
-  CHECK(!c.set_released(false, 0));
-  c.loop(0);
-  CHECK(bus.sent.empty());
-  CHECK(!c.take_trip_event());  // restored, not a new event
-}
-
-
 // ---------------------------------------------------------------- settings commands
 static Frame ack_frame(uint8_t status, uint8_t reg, uint16_t raw) {
   return frame(ID_SET_ACK, {status, reg, 0, 0, 0, 0, uint8_t(raw >> 8), uint8_t(raw & 0xFF)});
@@ -580,10 +527,10 @@ static void test_settings_refusals_send_nothing() {
     c.loop(t);
   CHECK(count_id(bus, ID_SET) == 0);
   CHECK(c.command().seq == 0);
-  // telemetry above the trip: trip releases, and nothing can be submitted
+  // telemetry above 48.8 V: the over-voltage correction runs, user commands wait
   c.on_frame(vout_frame(49.5), 2000);
-  CHECK(c.submit(Setting::OFFLINE_CURRENT, 20.0, 2001) == SubmitResult::RELEASED);
-  CHECK(!c.set_released(false, 2002));
+  CHECK(c.ov_state() == OvState::CORRECTING);
+  CHECK(c.submit(Setting::OFFLINE_CURRENT, 20.0, 2001) == SubmitResult::BUSY);
 }
 
 static void test_settings_timeout_is_unknown_no_retry() {
@@ -1037,158 +984,227 @@ static void test_end_holdoff() {
   CHECK(c.state(t) == CanState::STARTING);
 }
 
-// ---------------------------------------------------------------- over-voltage correction
-static ControllerConfig correct_cfg() {
-  ControllerConfig cfg{1000, 3000};
-  cfg.ov_correct = true;
-  return cfg;
-}
+// ---------------------------------------------------------------- over-voltage protection
 static const uint16_t RAW_48V = 0xC000;  // 48.0 V x 1024
-
-// Polling, then a reading above the trip threshold: 48.0 V offline, then online, then verify.
-static void test_ov_correction_ok() {
-  FakeBus bus;
-  Controller c(correct_cfg(), bus.fn());
-  online(c, 0);
-  c.loop(0);  // poll
-  c.on_frame(vout_frame(53.5), 100);
-  CHECK(!c.overvoltage_tripped() && !c.released());
-  CHECK(c.ov_correction() == OvCorrection::RUNNING);
-  CHECK(c.take_correction_event() && !c.take_correction_event());
-  CHECK(c.counters().overvoltage_corrections == 1 && c.counters().overvoltage_trips == 0);
-  CHECK(c.submit(Setting::OFFLINE_CURRENT, 10.0, 100) == SubmitResult::BUSY);  // user writes wait
-  c.loop(200);
-  CHECK(data_is(bus.sent.back(), {0x01, 0x01, 0, 0, 0, 0, 0xC0, 0x00}));  // offline 48.0 V
-  c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 250);
-  c.loop(300);  // command gap
-  c.loop(600);
-  CHECK(data_is(bus.sent.back(), {0x01, 0x00, 0, 0, 0, 0, 0xC0, 0x00}));  // online 48.0 V
-  c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 650);
-  c.loop(700);
-  c.on_frame(vout_frame(52.0), 1000);  // still falling: no trip
-  CHECK(c.ov_correction() == OvCorrection::RUNNING && !c.overvoltage_tripped());
-  c.on_frame(vout_frame(48.6), 2000);  // above the verify limit
-  CHECK(c.ov_correction() == OvCorrection::RUNNING);
-  c.on_frame(vout_frame(48.12), 3000);
-  CHECK(c.ov_correction() == OvCorrection::DONE && c.take_correction_event());
-  CHECK(!c.overvoltage_tripped() && !c.released());
-  CHECK(c.known(Setting::OFFLINE_VOLTAGE).known && c.known(Setting::OFFLINE_VOLTAGE).raw == RAW_48V);
-  CHECK(c.take_offline_event());
-  // only voltage registers, only 48.0 V
-  for (const auto &f : bus.sent)
-    CHECK(f.id == ID_POLL || f.id == ID_INFO_REQ || f.id == ID_ELABEL_REQ ||
-          (f.id == ID_SET && f.data[1] <= 0x01 && f.data[6] == 0xC0 && f.data[7] == 0x00));
-  CHECK(count_id(bus, ID_SET) == 2);
-  // once per boot: a second over-voltage trips at once
-  c.on_frame(vout_frame(50.0), 10000);
-  CHECK(c.overvoltage_tripped() && c.released());
-  CHECK(count_id(bus, ID_SET) == 2);
-}
+static const std::initializer_list<uint8_t> ONLINE_48 = {0x01, 0x00, 0, 0, 0, 0, 0xC0, 0x00};
+static const std::initializer_list<uint8_t> OFFLINE_48 = {0x01, 0x01, 0, 0, 0, 0, 0xC0, 0x00};
+static const std::initializer_list<uint8_t> POWER_OFF = {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0};
 
 static void run_until(Controller &c, uint32_t from, uint32_t to) {
   for (uint32_t t = from; t < to; t += 10)
     c.loop(t);
 }
+static size_t count_data(const FakeBus &bus, std::initializer_list<uint8_t> d) {
+  size_t n = 0;
+  for (const auto &f : bus.sent)
+    n += f.id == ID_SET && data_is(f, d);
+  return n;
+}
+// polling, a reading of `v` at t=100, and the first correction frame on the bus
+static void start_ov(Controller &c, double v = 53.5) {
+  online(c, 0);
+  c.loop(0);  // poll
+  c.on_frame(vout_frame(v), 100);
+  c.loop(100);
+}
 
-static void test_ov_correction_failures() {
-  {  // offline write refused: trip, online never sent
+// Online 48.0 V first, then offline 48.0 V, then the output reads <= 48.5 V.
+static void test_ov_correct_ok() {
+  FakeBus bus;
+  Controller c({1000, 3000}, bus.fn());
+  start_ov(c);
+  CHECK(c.ov_state() == OvState::CORRECTING && c.take_ov_event() && !c.take_ov_event());
+  CHECK(!c.released());
+  CHECK(data_is(bus.sent.back(), ONLINE_48));
+  CHECK(c.submit(Setting::OFFLINE_CURRENT, 10.0, 100) == SubmitResult::BUSY);  // user writes wait
+  c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 120);
+  c.loop(140);
+  CHECK(data_is(bus.sent.back(), OFFLINE_48));  // at once, no command gap
+  c.on_frame(vout_frame(48.6), 150);            // falling, still above the verify limit
+  c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 160);
+  c.loop(170);
+  CHECK(c.ov_state() == OvState::CORRECTING);
+  run_until(c, 180, 400);
+  CHECK(count_id(bus, ID_POLL) >= 2);  // polled every 250 ms while correcting
+  c.on_frame(vout_frame(48.12), 400);
+  CHECK(c.ov_state() == OvState::CORRECTED && c.take_ov_event());
+  CHECK(c.known(Setting::OFFLINE_VOLTAGE).known && c.known(Setting::OFFLINE_VOLTAGE).raw == RAW_48V);
+  CHECK(c.take_offline_event());
+  CHECK(c.counters().overvoltage_corrections == 1 && c.counters().overvoltage_shutdowns == 0);
+  CHECK(count_id(bus, ID_SET) == 2);
+  // a second over-voltage this boot: power off at once, no second correction
+  c.on_frame(vout_frame(50.0), 10000);
+  CHECK(c.ov_state() == OvState::SHUTTING_DOWN);
+  c.loop(10000);
+  CHECK(data_is(bus.sent.back(), POWER_OFF));
+  c.on_frame(frame(ID_SET_ACK, POWER_OFF), 10020);
+  c.loop(10030);
+  CHECK(c.ov_state() == OvState::SHUT_DOWN);
+  c.on_frame(vout_frame(3.0), 11000);  // the output fell
+  run_until(c, 11000, 20000);
+  CHECK(c.ov_state() == OvState::SHUT_DOWN && !c.released());  // keeps polling
+  CHECK(count_data(bus, ONLINE_48) == 1 && count_data(bus, OFFLINE_48) == 1 && count_data(bus, POWER_OFF) == 1);
+}
+
+// A reading <= 48.5 V between the two ACKs counts: corrected on the offline ACK.
+static void test_ov_correct_low_before_offline_ack() {
+  FakeBus bus;
+  Controller c({1000, 3000}, bus.fn());
+  start_ov(c);
+  c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 120);
+  c.loop(140);
+  c.on_frame(vout_frame(48.1), 150);
+  c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 160);
+  c.loop(170);
+  CHECK(c.ov_state() == OvState::CORRECTED);
+}
+
+static void ack_off(Controller &c, uint32_t t) { c.on_frame(frame(ID_SET_ACK, POWER_OFF), t); }
+
+static void test_ov_shutdown_paths() {
+  {  // online write refused: power off, offline never sent
     FakeBus bus;
-    Controller c(correct_cfg(), bus.fn());
-    online(c, 0);
-    c.loop(0);
-    c.on_frame(vout_frame(53.5), 100);
-    c.loop(200);
-    c.on_frame(ack_frame(0x21, 0x01, RAW_48V), 250);
-    run_until(c, 260, 2000);
-    CHECK(c.overvoltage_tripped() && c.released());
-    CHECK(c.ov_correction() == OvCorrection::FAILED);
-    CHECK_NEAR(c.overvoltage_trip_value(), 53.5, 1e-3);
-    CHECK(count_id(bus, ID_SET) == 1);
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    c.on_frame(ack_frame(0x21, 0x00, RAW_48V), 120);
+    c.loop(140);
+    CHECK(c.ov_state() == OvState::SHUTTING_DOWN && data_is(bus.sent.back(), POWER_OFF));
+    CHECK(count_data(bus, OFFLINE_48) == 0);
+    ack_off(c, 160);
+    c.loop(170);
+    CHECK(c.ov_state() == OvState::SHUT_DOWN && c.counters().overvoltage_shutdowns == 1);
   }
-  {  // no ACK: timeout, trip, no retry
+  {  // no ACK for the online write: timeout, then power off
     FakeBus bus;
-    Controller c(correct_cfg(), bus.fn());
-    online(c, 0);
-    c.loop(0);
-    c.on_frame(vout_frame(53.5), 100);
-    run_until(c, 200, 5000);
-    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::FAILED);
-    CHECK(count_id(bus, ID_SET) == 1);
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    run_until(c, 110, 1200);
+    CHECK(c.ov_state() == OvState::SHUTTING_DOWN && data_is(bus.sent.back(), POWER_OFF));
+    CHECK(count_data(bus, ONLINE_48) == 1 && count_data(bus, OFFLINE_48) == 0);
   }
-  {  // both ACKed but the output stays high: trip when the window ends
+  {  // offline write refused after online was acknowledged: power off
     FakeBus bus;
-    Controller c(correct_cfg(), bus.fn());
-    online(c, 0);
-    c.loop(0);
-    c.on_frame(vout_frame(53.5), 100);
-    c.loop(200);
-    c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 250);
-    run_until(c, 260, 700);
-    c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 710);
-    for (uint32_t t = 720; t < 20100; t += 10) {
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 120);
+    c.loop(140);
+    c.on_frame(vout_frame(48.1), 150);
+    c.on_frame(ack_frame(0x21, 0x01, RAW_48V), 160);
+    c.loop(170);
+    CHECK(c.ov_state() == OvState::SHUTTING_DOWN && data_is(bus.sent.back(), POWER_OFF));
+  }
+  {  // both acknowledged, but the output stays high: power off after 3 s
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 120);
+    c.loop(140);
+    c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 160);
+    for (uint32_t t = 170; t < 3100; t += 10) {
+      if (t % 250 == 0)
+        c.on_frame(vout_frame(53.4), t);
+      c.loop(t);
+    }
+    CHECK(c.ov_state() == OvState::CORRECTING);  // window: 3 s from the detection at 100
+    run_until(c, 3100, 3200);
+    CHECK(c.ov_state() == OvState::SHUTTING_DOWN && data_is(bus.sent.back(), POWER_OFF));
+  }
+  {  // power off never acknowledged: sent twice, then silent for the rest of the boot
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    c.on_frame(ack_frame(0x21, 0x00, RAW_48V), 120);
+    run_until(c, 130, 5000);
+    CHECK(count_data(bus, POWER_OFF) == 2);
+    CHECK(c.ov_state() == OvState::FAILED && c.released());
+    CHECK(!c.set_released(false, 5000));  // no way back to polling until reboot
+    const size_t n = bus.sent.size();
+    run_until(c, 5000, 60000);
+    CHECK(bus.sent.size() == n);
+    CHECK(c.state(60000) == CanState::RELEASED);
+  }
+  {  // power off acknowledged but the output does not fall: silent after 5 s
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    c.on_frame(ack_frame(0x21, 0x00, RAW_48V), 120);
+    c.loop(140);
+    ack_off(c, 160);
+    for (uint32_t t = 170; t < 5400; t += 10) {
       if (t % 1000 == 0)
         c.on_frame(vout_frame(53.4), t);
       c.loop(t);
     }
-    CHECK(!c.overvoltage_tripped());  // window not over yet (20 s from the detection)
-    run_until(c, 20100, 20200);
-    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::FAILED);
-    CHECK(count_id(bus, ID_SET) == 2);
+    CHECK(c.ov_state() == OvState::FAILED && c.released());
+    CHECK(count_data(bus, POWER_OFF) == 1);
+  }
+  {  // switched back on after a shutdown, over again: power off again
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    start_ov(c);
+    c.on_frame(ack_frame(0x21, 0x00, RAW_48V), 120);
+    c.loop(140);
+    ack_off(c, 160);
+    c.loop(170);
+    c.on_frame(vout_frame(0.4), 1000);
+    c.on_frame(vout_frame(53.5), 20000);
+    CHECK(c.ov_state() == OvState::SHUTTING_DOWN);
+    c.loop(20000);
+    CHECK(count_data(bus, POWER_OFF) == 2);
   }
   {  // a queued user command is dropped, never sent
     FakeBus bus;
-    Controller c(correct_cfg(), bus.fn());
+    Controller c({1000, 3000}, bus.fn());
     online(c, 0);
     c.loop(0);
     CHECK(c.submit(Setting::OFFLINE_CURRENT, 10.0, 50) == SubmitResult::ACCEPTED);
     c.on_frame(vout_frame(53.5), 60);
     CHECK(c.command().state == CmdState::NOT_SENT);
-    c.loop(400);
-    CHECK(data_is(bus.sent.back(), {0x01, 0x01, 0, 0, 0, 0, 0xC0, 0x00}));
+    c.loop(100);
+    CHECK(data_is(bus.sent.back(), ONLINE_48));
     for (const auto &f : bus.sent)
       CHECK(!(f.id == ID_SET && f.data[1] == 0x04));
   }
-  {  // rectifier silent during the correction: trip
-    FakeBus bus;
-    ControllerConfig cfg = correct_cfg();
-    cfg.startup_holdoff_ms = 20000;
-    Controller c(cfg, bus.fn());
-    c.set_released(false, 0);
-    uint32_t t = 0;
-    for (; t < 22000; t += 10) {
-      if (t % 400 == 0)
-        c.on_frame(bcast(true), t);
-      c.loop(t);
-    }
-    CHECK(!c.holdoff_active());
-    feed_telemetry(c, t);
-    c.on_frame(vout_frame(53.5), t);
-    CHECK(c.ov_correction() == OvCorrection::RUNNING);
-    run_until(c, t, t + 15000);  // nothing heard for 15 s
-    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::FAILED);
-  }
-  {  // during the hold-off (another controller polled it): trip, never write
+  {  // seen during the hold-off (another controller polling): power off, never a setting
     FakeBus bus;
     Controller c(holdoff_cfg(), bus.fn());
     c.set_released(false, 0);
     c.on_frame(vout_frame(53.5), 10);
-    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::IDLE);
-    CHECK(bus.sent.empty());
+    CHECK(c.ov_state() == OvState::SHUTTING_DOWN && !c.holdoff_active());
+    c.loop(20);
+    CHECK(bus.sent.size() == 1 && data_is(bus.sent[0], POWER_OFF));
   }
-  {  // correction off (default): trip at once
+  {  // rectifier silent during the correction: silent
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    ControllerConfig cfg{1000, 3000};
+    cfg.startup_holdoff_ms = 20000;
+    Controller h(cfg, bus.fn());
+    h.set_released(false, 0);
+    uint32_t t = 0;
+    for (; t < 22000; t += 10) {
+      if (t % 400 == 0)
+        h.on_frame(bcast(true), t);
+      h.loop(t);
+    }
+    feed_telemetry(h, t);
+    h.on_frame(vout_frame(53.5), t);
+    CHECK(h.ov_state() == OvState::CORRECTING);
+    run_until(h, t, t + 15000);  // nothing heard
+    CHECK(h.ov_state() == OvState::FAILED && h.released());
+    (void) c;
+  }
+  {  // at the threshold: nothing happens
     FakeBus bus;
     Controller c({1000, 3000}, bus.fn());
     online(c, 0);
-    c.on_frame(vout_frame(53.5), 10);
-    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::IDLE);
+    c.on_frame(vout_frame(48.8), 10);
+    CHECK(c.ov_state() == OvState::IDLE);
   }
 }
 
 int main() {
   test_hard_voltage_cap();
-  test_overvoltage_trip();
-  test_overvoltage_seen_while_released();
-  test_overvoltage_restore();
   test_poll_vector();
   test_setpoint_vectors();
   test_setpoint_rounding_and_errors();
@@ -1216,8 +1232,9 @@ int main() {
   test_energy();
   test_flat_json();
   test_host_allowed();
-  test_ov_correction_ok();
-  test_ov_correction_failures();
+  test_ov_correct_ok();
+  test_ov_correct_low_before_offline_ack();
+  test_ov_shutdown_paths();
   test_startup_holdoff();
   test_startup_holdoff_tracked_while_released();
   test_holdoff_disabled_by_default();

@@ -24,14 +24,14 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | Every boot | Start-up hold-off: the CAN controller is listen-only (sends nothing, not even ACK bits) until the rectifier has been heard for 20 s without a gap over 2 s (and not reporting "not ready"). Settings are refused with 503 meanwhile |
 | After the hold-off | Polls: the telemetry request every second, plus info and E-label once. Never sends a setting by itself |
 | Rectifier silent for 10 s | Stops transmitting and holds off again until it has been heard for 20 s |
-| Output above 48.8 V while polling (first time this boot) | Writes 48.0 V offline, then online, at once, and waits for the output to read 48.5 V or less within 20 s. If an ACK is missing or refused, or the output stays high, it trips (next row) |
-| Output above 48.8 V otherwise (second time this boot, during the hold-off, or the correction failed) | Listen-only at once and latches an over-voltage trip (stored across reboots). The rectifier returns to offline after ~60 s. Polling resumes only when I clear the trip |
+| Output above 48.8 V while polling (first time this boot) | Writes 48.0 V online, then offline, at once; the output must read 48.5 V or less within 3 s. If an ACK is missing or refused, or the output stays high: power off (next row) |
+| Output above 48.8 V otherwise (second time this boot, during the hold-off, or the correction failed) | Power off (01 31 = 01) at once, resent once if not acknowledged. Red LED; the output and the gateway stay off until I cycle the mains. If even that fails, the gateway goes silent until it reboots |
 | Settings change (UI or API, confirmed) | Writes offline, then the same online value; waits for each ACK. No retries; no answer = unknown outcome, further writes blocked until I acknowledge it |
 | Power off (header button or API, confirmed) | Sends 01 31 = 01 once. The output switches off and stays off, and the gateway with it. Mains off for about 30 s, then on, brings both back |
 | Power on (header button while bit 9 is set, or API, confirmed) | Sends 01 31 = 00 once. The output comes back at the stored offline voltage. Only reachable when the gateway has another power source |
 | Wi-Fi lost | Keeps polling on CAN, sends nothing else |
 | CAN lost / bus-off | Telemetry goes stale, writes are refused; the controller recovers by itself with backoff |
-| Gateway reboot | Restores the trip; never replays a setting |
+| Gateway reboot | Never replays a setting |
 | Rectifier output off | The gateway is powered from it, so it is off too |
 
 ## First bring-up on a rectifier
@@ -42,9 +42,9 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 3. Open the UI and expand *CAN bus & diagnostics*. The rectifier's broadcasts must show up under
    *IDs seen* (0x1001117E, 0x100011FE). If not, check wiring and CAN-H/L.
 4. A rectifier with factory settings runs at 53.5 V. Right after the start-up hold-off the gateway
-   sees that, writes 48.0 V offline and online, and the UI shows *Over-voltage corrected*. Check
-   the meter reads about 48 V. If the UI shows a trip instead, the rectifier did not take the
-   setting: leave nothing connected to it.
+   sees that, writes 48.0 V online and offline, and the UI shows *Over-voltage corrected*. Check
+   the meter reads about 48 V. If the rectifier powers off instead (red LED), it did not take the
+   setting in time: cycle the mains and check again; the offline write may have taken.
 5. Set the current limit. Check that *In effect* matches.
 6. Power-cycle the mains and check the meter again before connecting anything.
 

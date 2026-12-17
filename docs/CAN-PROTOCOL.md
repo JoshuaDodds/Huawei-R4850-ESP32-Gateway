@@ -12,7 +12,7 @@ and tested in `tests/test_main.cpp`.
 Classical CAN 2.0B at 125 kbit/s, 29-bit extended IDs, DLC 8. Frames that are not extended,
 are RTR, or have a DLC other than 8 are counted as invalid and ignored. The ESP32-C5's TWAI
 controller runs through the ESP-IDF 6.1 node API (`twai_transport.*`). It is listen-only while
-an over-voltage trip is latched or in the start-up hold-off, and in normal mode while polling, with at most 3 hardware
+in the start-up hold-off or silent (a failed over-voltage power off), and in normal mode while polling, with at most 3 hardware
 retries per frame.
 
 ID layout (patagonaa): bits 28–23 protocol (0x21 controller ↔ PSU), 22–16 address, 15–8 command,

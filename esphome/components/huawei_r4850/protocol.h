@@ -45,11 +45,11 @@ constexpr uint32_t EXT_ID_MASK = 0x1FFFFFFF;
 // above HARD_MAX_VOLTAGE_V can be encoded.
 constexpr double HARD_MAX_VOLTAGE_V = 48.0;
 constexpr uint16_t HARD_MAX_VOLTAGE_RAW = 49152;  // 48.0 * 1024
-// Measured output above this while polling trips the gateway into release (latched).
+// Measured output above this starts the over-voltage protection (correct to 48.0 V, else power off).
 constexpr double OVERVOLTAGE_TRIP_V = 48.8;
 static_assert(HARD_MAX_VOLTAGE_V < OVERVOLTAGE_TRIP_V && OVERVOLTAGE_TRIP_V < 49.0, "voltage limits");
-// Over-voltage correction: after writing 48.0 V (offline, then online) the measured output must
-// come down to this within the verify window, or the gateway trips.
+// Over-voltage correction: after writing 48.0 V (online, then offline) the measured output must
+// come down to this within the verify window, or the gateway powers the rectifier off.
 constexpr double OV_CORRECT_VERIFY_V = 48.5;
 static_assert(HARD_MAX_VOLTAGE_V < OV_CORRECT_VERIFY_V && OV_CORRECT_VERIFY_V < OVERVOLTAGE_TRIP_V, "verify limit");
 static_assert(HARD_MAX_VOLTAGE_RAW == uint16_t(HARD_MAX_VOLTAGE_V * 1024), "raw limit");

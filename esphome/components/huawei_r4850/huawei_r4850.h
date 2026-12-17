@@ -1,5 +1,5 @@
 // ESPHome glue for the Huawei R4850G2 gateway: CAN transport (ESP-IDF TWAI node API),
-// ESPHome entities, the persisted over-voltage trip / remembered offline settings and the
+// ESPHome entities, the remembered offline settings and the
 // REST API (/api/v1/...).
 // Protocol and service logic live in protocol.h / controller.h (pure, host-tested).
 #pragma once
@@ -76,19 +76,8 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override;
   bool isRequestHandlerTrivial() const override { return false; }
 
-  // Clears a latched over-voltage trip and resumes polling (safe from any task). Persisted from
-  // the main loop. False: no trip latched.
-  bool request_clear_trip();
 
  protected:
-  struct Persist {
-    uint32_t magic;
-    uint8_t released;     // kept for the stored layout: equals ov_tripped
-    uint8_t ov_tripped;   // over-voltage trip latched
-    uint8_t reserved[2];
-    float ov_trip_value;  // measured output voltage at the trip
-  };
-  static constexpr uint32_t PERSIST_MAGIC = 0x48524C32;  // "HRL2"
   // Offline (non-volatile) settings the rectifier acknowledged: the rectifier cannot be asked
   // for them, so the gateway remembers the last acknowledged values.
   struct OfflinePersist {
@@ -103,7 +92,6 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   static constexpr uint32_t OFFLINE_MAGIC = 0x48524F31;  // "HRO1"
 
   void publish_();
-  void persist_latch_();
   void persist_offline_();
   std::string telemetry_json_(uint32_t now);
   std::string status_json_(uint32_t now);
@@ -128,12 +116,10 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   bool holdoff_was_active_{true};
   Controller *ctl_{nullptr};
   Mutex lock_;
-  ESPPreferenceObject pref_;
   ESPPreferenceObject offline_pref_;
   bool offline_dirty_{false};
   bool allow_writes_{false};
   bool allow_power_{false};  // POST /api/v1/control/power-off|power-on (01 31)
-  bool latch_dirty_{false};
   uint32_t publish_interval_ms_{1000};
   uint32_t last_publish_{0};
   uint32_t last_bus_check_{0};

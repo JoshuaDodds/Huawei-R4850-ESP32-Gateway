@@ -37,7 +37,6 @@ except where they say "illustrative".
 | GET | `/api/v1/status` | Firmware, uptime, Wi-Fi, control state, power state, CAN health, counters, IDs seen |
 | POST | `/api/v1/control/power-off` | `{"confirm":true}`: switch the rectifier output off (01 31 = 01). The gateway switches off with it |
 | POST | `/api/v1/control/power-on` | `{"confirm":true}`: switch the output back on (01 31 = 00) |
-| POST | `/api/v1/control/clear-trip` | `{"confirm":true}`: clear a latched over-voltage trip; polling resumes |
 | POST | `/api/v1/diag/probe-settings` | `{"confirm":true}`: ask the rectifier to read 01 00/01/03/04 (0x82, read-only). Results in `/info` |
 | POST | `/api/v1/energy/reset` | Reset the Ah / Wh counters |
 
@@ -61,8 +60,8 @@ From my unit (no load):
 }
 ```
 
-- A field is `null` when never received, older than `stale_timeout` (3000 ms), or while an
-  over-voltage trip is latched. A missing value is never sent as zero.
+- A field is `null` when never received, older than `stale_timeout` (3000 ms), or while the
+  gateway is silent. A missing value is never sent as zero.
 - `valid`: output voltage, output current and input voltage are all fresh and the gateway is
   polling. `age_ms`: age of the oldest of those three.
 - `output_current_a` is register 0x81 (fast); `output_current_filtered_a` is 0x82 (slow).
@@ -74,7 +73,7 @@ From my unit (no load):
   normal). Bytes 4..7 are the 32-bit alarm/status word of Huawei's CAN protocol guide,
   Appendix A (in patagonaa's repository), e.g. `00008000` = bit 15, CAN communication quality
   poor; bit 9 (`00000200`) = module shut down, set while the output is switched off.
-- `state`: `holdoff`, `starting`, `online`, `stale`, `bus_off`, `tripped`.
+- `state`: `holdoff`, `starting`, `online`, `stale`, `bus_off`, `silent`.
 
 ### Settings
 
@@ -103,7 +102,7 @@ error status 0x21 and zeros (probed on my unit, 2026-12-16). So:
 {
   "schema_version": 1, "writes_enabled": true, "writable": true,
   "current_raw_per_a": 20.0, "nominal_current_a": 52.0,
-  "limits": {"hard_max_voltage_v": 48.0, "overvoltage_trip_v": 48.8, "online_voltage_min_v": 41.5,
+  "limits": {"hard_max_voltage_v": 48.0, "overvoltage_threshold_v": 48.8, "online_voltage_min_v": 41.5,
              "offline_voltage_min_v": 48.0, "current_max_a": 62.5},
   "online":  {"voltage_v": {"value": null, "raw": null, "source": null, "age_s": null},
               "current_a": {"value": 20.0, "raw": 400, "source": "acknowledged", "age_s": 12}},
@@ -118,9 +117,9 @@ error status 0x21 and zeros (probed on my unit, 2026-12-16). So:
 
 The values above are illustrative. `source`: `acknowledged` (this boot), `remembered`
 (acknowledged before a reboot), `null` (not set through this gateway). Online values are
-forgotten when the gateway stops talking (trip, or the rectifier silent for 10 s), because the
+forgotten when the gateway stops talking (silent, or the rectifier silent for 10 s), because the
 rectifier returns to offline. `writable` is true when a write
-would be accepted now: writes enabled, polling, valid telemetry, no trip, nothing unresolved.
+would be accepted now: writes enabled, polling, valid telemetry, nothing unresolved.
 
 #### POST /api/v1/settings
 
@@ -154,7 +153,7 @@ Response (200):
 |---|---|---|
 | 400 | `bad_body`, `one_setting`, `bad_value`, `confirm_required` | Malformed request: nothing sent |
 | 403 | `writes_disabled` | Build has `allow_settings_writes: false` |
-| 409 | `tripped`, `busy`, `unresolved_command` | Not possible now: nothing sent |
+| 409 | `silent`, `busy`, `unresolved_command` | Not possible now: nothing sent |
 | 422 | `invalid_value` (`above_hard_voltage_limit`, `below_range`, `above_range`, ...) | Refused by the encoder: nothing sent |
 | 422 | result `rejected` | The rectifier refused: nothing changed |
 | 502 | result `mismatch` | Acknowledged with another value: outcome unknown |
@@ -200,9 +199,9 @@ numbers replaced):
   "firmware": {"name": "huawei-r4850-gateway", "version": "0.3.0", "esphome": "2026.12.0"},
   "uptime_s": 3600,
   "wifi": {"connected": true, "ssid": "...", "rssi_dbm": -39, "ip": "192.0.2.10"},
-  "control": {"state": "polling", "overvoltage_trip": false, "overvoltage_trip_v": null,
-              "voltage_hard_max_v": 48.0, "overvoltage_trip_threshold_v": 48.8,
-              "overvoltage_correction": {"state": "idle", "detected_v": null, "verify_v": 48.5, "age_s": null},
+  "control": {"state": "polling", "voltage_hard_max_v": 48.0,
+              "overvoltage": {"state": "idle", "detected_v": null, "age_s": null, "threshold_v": 48.8,
+                              "verify_v": 48.5, "window_ms": 3000},
               "settings_writes": "enabled", "power_control": "enabled", "output_shut_down": false,
               "policy": "hold"},
   "can": {"state": "online", "bitrate": 125000, "controller": "normal", "controller_failed": false,
@@ -214,15 +213,16 @@ numbers replaced):
           "counters": {"polls_sent": 27, "poll_failures": 0, "frames_rx": 511, "telemetry_frames": 351,
                        "unsolicited_rx": 76, "acks_rx": 0, "stray_acks": 0, "commands_sent": 0,
                        "reads_sent": 2, "invalid_frames": 0, "unknown_ids": 0, "unknown_fields": 0,
-                       "foreign_tx_ids": 0, "overvoltage_trips": 0, "overvoltage_corrections": 0},
+                       "foreign_tx_ids": 0, "overvoltage_corrections": 0, "overvoltage_shutdowns": 0},
           "load_raw": 0,
           "ids": [{"id": "0x1001117E", "count": 42, "age_ms": 120, "data": "00 01 00 00 00 00 00 00"}]}
 }
 ```
 
-- `state`: `polling`, or `tripped` while an over-voltage trip is latched.
-- `overvoltage_correction`: `state` is `idle`, `running`, `done` or `failed` (this boot);
-  `detected_v` is the reading that started it, `age_s` the time since.
+- `state`: `polling`, or `silent` after a failed over-voltage power off.
+- `overvoltage.state` (this boot): `idle`, `correcting`, `corrected`, `shutting_down`,
+  `shut_down` or `failed`; `detected_v` is the reading that started the current step, `age_s`
+  the time since.
 - `output_shut_down`: alarm bit 9 (module shut down) from the latest telemetry; `null` without
   live telemetry.
 - `foreign_tx_ids` counts frames carrying this gateway's own TX IDs. Non-zero means another
@@ -231,24 +231,26 @@ numbers replaced):
 - `startup_holdoff`: `active` while the gateway waits; `heard_ms` is how long the rectifier has
   been heard without a gap (`null` if not); `required_ms` is the configured hold-off.
 
-### Polling, hold-off and trip
+### Polling, hold-off and over-voltage protection
 
-- The gateway always polls once the start-up hold-off is over. There is no release.
+- The gateway always polls once the start-up hold-off is over. There is no release and no stored
+  trip.
 - **Start-up hold-off:** after every boot the TWAI controller is **listen-only** (no frames, ACK
   bits or error frames) until the rectifier has been heard for 20 s (`startup_holdoff`,
   5–120 s) without a gap over 2 s and without a "not ready" broadcast. If the rectifier is
   silent for 10 s, the gateway stops transmitting and holds off again. My rectifier powers up at
   46 V for a few seconds; polling during that time held it there.
-- **Over-voltage correction:** the first output reading above 48.8 V while polling (once per
-  boot) writes 48.0 V offline, then online, with the usual ACK checks and no retries. Then the
-  output must read 48.5 V or less within 20 s of the detection. User commands are refused
-  (`busy`) meanwhile, and a queued one is dropped. A refused, missing or unknown ACK, an output
-  that stays high, or a second over-voltage in the same boot trips.
-- **Over-voltage trip:** switches the controller to listen-only at once and latches the trip,
-  across reboots. A reading above 48.8 V during the start-up hold-off (another controller
-  polling) trips without a correction. No polls, reads, settings or keepalive; within
-  about 60 s the rectifier returns to its offline values. `clear-trip` clears it and polling
-  resumes (after the hold-off, if it applies).
+- **Over-voltage correction:** the first output reading above 48.8 V this boot, while polling,
+  writes 48.0 V online (takes effect at once), then offline (persists), with the usual ACK
+  checks and no retries, polling every 250 ms meanwhile. The output must read 48.5 V or less
+  within 3 s of the detection. User commands are refused (`busy`) meanwhile, and a queued one is
+  dropped.
+- **Over-voltage power off:** a refused, missing or unknown ACK, an output still high after 3 s,
+  a second over-voltage this boot, or one seen during the hold-off (another controller polling)
+  sends power off (01 31 = 01) at once, resent once if not acknowledged. The rectifier output
+  switches off (red LED) and stays off until a mains power cycle; the gateway, powered from it,
+  switches off too. If the power off is not acknowledged, or the output does not fall within
+  5 s, the gateway stops every transmission (`silent`) until it reboots.
 - While polling the gateway sends: `0x108040FE` (telemetry request) every second; once per boot,
   `0x108150FE` (info) and `0x1081D2FE` (E-label); settings only on request; the 0x82 probe
   only on request.
@@ -281,8 +283,7 @@ The UI shows **Power off** in the header, and **Power on** while `output_shut_do
 ### Other errors
 
 `{"error":"code","message":"..."}`. 403: `host_not_allowed` (POST), `power_control_disabled`.
-404: unknown path. 405: wrong method. 413: body over 256 bytes. 409 on clear-trip:
-`not_tripped`.
+404: unknown path. 405: wrong method. 413: body over 256 bytes.
 
 ## ESPHome entities
 

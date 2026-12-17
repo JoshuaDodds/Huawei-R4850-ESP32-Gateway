@@ -35,15 +35,22 @@ struct ControllerConfig {
   uint32_t startup_holdoff_ms{0};
   uint32_t holdoff_gap_ms{2000};     // a longer silence restarts the hold-off timer
   uint32_t holdoff_rearm_ms{10000};  // no rectifier frame this long: hold-off applies again
-  // Over-voltage correction (once per boot): an output above OVERVOLTAGE_TRIP_V while polling
-  // writes 48.0 V offline, then online, and must read <= OV_CORRECT_VERIFY_V within
-  // ov_correct_window_ms of the detection; anything else trips. Off: trip at once.
-  bool ov_correct{false};
-  uint32_t ov_correct_window_ms{20000};
+  // Over-voltage protection (always on). The first output reading above OVERVOLTAGE_TRIP_V this
+  // boot, while polling, writes 48.0 V online, then offline; the output must read
+  // <= OV_CORRECT_VERIFY_V within ov_correct_window_ms of the detection. Anything else (a
+  // refused or missing ACK, the output staying high, a second over-voltage, one seen during the
+  // hold-off) sends power off (01 31 = 01).
+  uint32_t ov_correct_window_ms{3000};
+  uint32_t ov_poll_ms{250};             // poll interval while correcting
+  uint32_t ov_off_fall_ms{5000};        // after the power-off ACK the output must fall this fast
 };
 
-enum class OvCorrection : uint8_t { IDLE, RUNNING, DONE, FAILED };
-const char *ov_correction_str(OvCorrection s);
+// IDLE: nothing seen. CORRECTING: writing 48.0 V. CORRECTED: written and honoured.
+// SHUTTING_DOWN: power off sent / being sent. SHUT_DOWN: power off acknowledged and the output
+// fell. FAILED: power off not acknowledged (two sends) or the output did not fall: the gateway is
+// silent for the rest of the boot.
+enum class OvState : uint8_t { IDLE, CORRECTING, CORRECTED, SHUTTING_DOWN, SHUT_DOWN, FAILED };
+const char *ov_state_str(OvState s);
 
 struct FieldSample {
   bool seen{false};
@@ -72,8 +79,8 @@ struct Counters {
   uint32_t commands_sent{0};
   uint32_t unsolicited_rx{0};
   uint32_t foreign_tx_ids{0};     // frames with our own TX IDs: another controller on the bus
-  uint32_t overvoltage_trips{0};
   uint32_t overvoltage_corrections{0};
+  uint32_t overvoltage_shutdowns{0};
 };
 
 // ---- model info (0x50 info + 0xD2 E-label) ----
@@ -143,8 +150,7 @@ struct Command {
 
 enum class SubmitResult : uint8_t {
   ACCEPTED,
-  RELEASED,          // not polling: no CAN transmissions allowed
-  TRIPPED,           // over-voltage trip latched
+  RELEASED,          // silent: no CAN transmissions allowed (over-voltage protection failed)
   CAN_NOT_READY,     // bus-off or no valid telemetry (rectifier not answering)
   BUSY,              // a command is outstanding
   UNRESOLVED,        // the last command's outcome is unknown: clear it first
@@ -162,9 +168,9 @@ class Controller {
 
   Controller(ControllerConfig cfg, SendFn send);
 
-  // Release latch. released=true stops every transmission immediately. Rearm (false) starts
-  // polling; it never replays a setpoint. Rearm is refused (returns false) while the
-  // over-voltage trip is latched. The caller persists the latch.
+  // Silent mode. released=true stops every transmission immediately; false starts polling (it
+  // never replays a setpoint). The owner starts polling at boot; only a failed over-voltage
+  // shutdown makes the controller silent again. Refused (false) once that happened.
   bool set_released(bool released, uint32_t now);
   bool released() const { return released_; }
 
@@ -173,25 +179,14 @@ class Controller {
   bool holdoff_active() const { return !holdoff_done_; }
   int64_t holdoff_heard_ms(uint32_t now) const;  // -1: rectifier not heard (or gap)
 
-  // Over-voltage trip: output voltage above proto::OVERVOLTAGE_TRIP_V releases immediately and
-  // latches. Cleared only explicitly, and only while released.
-  bool overvoltage_tripped() const { return ov_tripped_; }
-  double overvoltage_trip_value() const { return ov_trip_value_; }
-  void restore_overvoltage_trip(bool tripped, double value);
-  bool clear_overvoltage_trip();
-  bool take_trip_event() {
-    const bool e = trip_event_;
-    trip_event_ = false;
-    return e;
-  }
-
-  OvCorrection ov_correction() const { return corr_state_; }
-  double ov_correction_value() const { return corr_value_; }  // output voltage at the detection
-  uint32_t ov_correction_at() const { return corr_started_; }
-  // True once per change of the correction state (for the owner to log).
-  bool take_correction_event() {
-    const bool e = corr_event_;
-    corr_event_ = false;
+  // Over-voltage protection (see ControllerConfig).
+  OvState ov_state() const { return ov_state_; }
+  double ov_value() const { return ov_value_; }  // output voltage that started the current step
+  uint32_t ov_at() const { return ov_at_; }
+  // True once per change of the protection state (for the owner to log).
+  bool take_ov_event() {
+    const bool e = ov_event_;
+    ov_event_ = false;
     return e;
   }
 
@@ -273,19 +268,27 @@ class Controller {
   bool heard_{false};
   uint32_t heard_since_{0};
   uint32_t heard_last_{0};
-  bool ov_tripped_{false};
-  double ov_trip_value_{0.0};
-  bool trip_event_{false};
-  void trip_(double v, uint32_t now);
+  // over-voltage protection
+  void on_output_voltage_(double v, uint32_t now);
   void start_correction_(double v, uint32_t now);
-  void step_correction_(uint32_t now);  // queues the next correction write, or fails
-  enum class CorrStep : uint8_t { OFFLINE_PENDING, OFFLINE_SENT, ONLINE_PENDING, ONLINE_SENT, VERIFY };
-  OvCorrection corr_state_{OvCorrection::IDLE};
-  CorrStep corr_step_{CorrStep::OFFLINE_PENDING};
-  bool corr_used_{false};
-  bool corr_event_{false};
-  double corr_value_{0.0};
-  uint32_t corr_started_{0};
+  void start_shutdown_(double v, uint32_t now);
+  void fail_(uint32_t now);
+  void step_ov_(uint32_t now);  // queues the next correction write or power off, or fails
+  void step_correction_(uint32_t now);
+  void step_shutdown_(uint32_t now);
+  void queue_(const proto::Frame &f, CmdKind kind, proto::Setting s, uint16_t raw, uint32_t now);
+  enum class CorrStep : uint8_t { ONLINE_PENDING, ONLINE_SENT, OFFLINE_PENDING, OFFLINE_SENT, VERIFY };
+  OvState ov_state_{OvState::IDLE};
+  CorrStep corr_step_{CorrStep::ONLINE_PENDING};
+  bool corr_low_{false};        // a reading <= OV_CORRECT_VERIFY_V since the online ACK
+  uint32_t off_seq_{0};         // the power-off command being waited for
+  uint8_t off_sends_{0};
+  uint32_t off_acked_at_{0};
+  bool off_fell_{false};         // the output fell after the power-off ACK
+  bool ov_event_{false};
+  bool silenced_{false};        // a failed shutdown: silent until reboot
+  double ov_value_{0.0};
+  uint32_t ov_at_{0};
   bool bus_off_{false};
   bool poll_started_{false};
   uint32_t last_poll_at_{0};
