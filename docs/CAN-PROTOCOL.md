@@ -12,7 +12,7 @@ and tested in `tests/test_main.cpp`.
 Classical CAN 2.0B at 125 kbit/s, 29-bit extended IDs, DLC 8. Frames that are not extended,
 are RTR, or have a DLC other than 8 are counted as invalid and ignored. The ESP32-C5's TWAI
 controller runs through the ESP-IDF 6.1 node API (`twai_transport.*`). It is listen-only while
-released or in the start-up hold-off, and in normal mode while polling, with at most 3 hardware
+an over-voltage trip is latched or in the start-up hold-off, and in normal mode while polling, with at most 3 hardware
 retries per frame.
 
 ID layout (patagonaa): bits 28–23 protocol (0x21 controller ↔ PSU), 22–16 address, 15–8 command,
@@ -75,8 +75,8 @@ Payload `01 <register> 00 00 00 00 <hi> <lo>`.
 
 - 48.0 V (`HARD_MAX_VOLTAGE_V`) is a compile-time ceiling in `encode_setting()`, checked on the
   value and on the encoded raw word. The rectifier's offline minimum is 48.0 V.
-- No other register (OVP 01 02, fan, standby, ...) can be encoded. Standby (01 32 = 01) and the
-  emergency shutdown test (01 31) are separate fixed frames in `protocol.h`.
+- No other register (OVP 01 02, fan, standby, ...) can be encoded. Power off / on (01 31 = 01 /
+  00) are separate fixed frames in `protocol.h`.
 - Encoding truncates: the raw value never exceeds the request.
 - Current scale: 20 per amp, as `MAX_CURRENT_MULTIPLIER` in r4850.c. Other sources use 30, or
   1024 per 100 % of nominal (19.7 per amp at 52 A). 20 sends the lowest raw value for a given
@@ -84,6 +84,15 @@ Payload `01 <register> 00 00 00 00 <hi> <lo>`.
 - Response 0x1081807E: success = byte 0 `0x01` and the same register and raw value. Anything
   else with byte 0 ≠ `0x01` is a rejection. A success with another value is a mismatch.
 - One command at a time, 1 s ACK timeout, no retries, at least 300 ms between commands.
+
+## Power off / on (0x108180FE, register 01 31)
+
+`01 31 00 01 00 00 00 00` switches the output off, `01 31 00 00 00 00 00 00` back on. Huawei's
+guide calls 0x131 "Emergency shutdown control" (0x00 default, 0x01 shutdown). The ACK echoes the
+request with byte 0 = `01`. On my unit the output stays off with or without CAN traffic (red
+LED), alarm bit 9 (module shut down) is set, and a mains power cycle of about 30 s clears it.
+Standby (01 32 = 01) is not used: my unit switches itself back on about 66 s after the last CAN
+frame.
 
 ## Get (0x108182FE): settings are not readable
 

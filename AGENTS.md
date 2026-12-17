@@ -13,9 +13,8 @@ this before writing, building or flashing:
   a pair: offline first, then the same online value. Never at startup, periodically, or as a
   replay. The only voltage that can be written is 48.0 V.
 - Never write OVP (01 02) or any register other than 01 00, 01 01, 01 03 and 01 04, plus the
-  experimental standby command: 01 32 with value 01 only (output off), on my confirmed request.
-  Never send 01 32 00 (on). Test firmware only (`allow_emergency_test`): 01 31 = 01 (emergency
-  shutdown) and 01 31 = 00 (its default), each on my confirmed request, never automatically.
+  power commands: 01 31 = 01 (power off) and 01 31 = 00 (power on), each only on my confirmed
+  request, never automatically. Never send standby (01 32).
 - Current is raw = A × 20 (r4850.c). I verified it on my unit, and it is the conservative choice.
   Do not change the factor without asking me.
 - Online mode keeps the voltage the rectifier is running at when a controller starts talking to
@@ -33,8 +32,10 @@ this before writing, building or flashing:
   `tests/run.sh`. Keep the transport, the service logic and the ESPHome glue separate.
 - Bump the version on every code change (`python3 tools/bump_version.py`). Keep docs current
   with the code: no plans or guesses, only what exists and what was measured.
-- Release must stop every CAN transmission (listen-only, no keepalive), and the latch persists
-  until an explicit rearm. A timeout is an unknown outcome, never a success. No blind retries.
+- The gateway polls whenever it runs, after the start-up hold-off; there is no release. The
+  over-voltage trip must stop every CAN transmission (listen-only, no keepalive), and it persists
+  across reboots until I clear it. A timeout is an unknown outcome, never a success. No blind
+  retries.
   No raw CAN endpoint.
 - Never commit secrets (`esphome/secrets.yaml`, `firmware/`). Never publish firmware images:
   they contain the passwords.

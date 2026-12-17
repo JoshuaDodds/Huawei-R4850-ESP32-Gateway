@@ -1,4 +1,4 @@
-"""Huawei R4850G2 rectifier gateway: CAN polling, settings (48.0 V hard cap), release latch, REST API."""
+"""Huawei R4850G2 rectifier gateway: CAN polling, settings (48.0 V hard cap), power off/on, REST API."""
 
 import esphome.codegen as cg
 from esphome import pins
@@ -21,8 +21,7 @@ CONF_STARTUP_HOLDOFF = "startup_holdoff"
 CONF_PUBLISH_INTERVAL = "publish_interval"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_ALLOW_SETTINGS_WRITES = "allow_settings_writes"
-CONF_ALLOW_STANDBY = "allow_standby"
-CONF_ALLOW_EMERGENCY_TEST = "allow_emergency_test"
+CONF_ALLOW_POWER_CONTROL = "allow_power_control"
 
 huawei_ns = cg.esphome_ns.namespace("huawei_r4850")
 HuaweiR4850 = huawei_ns.class_("HuaweiR4850", cg.Component)
@@ -53,10 +52,8 @@ CONFIG_SCHEMA = cv.Schema(
         # Online/offline setting writes over the API. The 48.0 V voltage cap is compiled into the
         # encoder and applies whatever this says.
         cv.Optional(CONF_ALLOW_SETTINGS_WRITES, default=False): cv.boolean,
-        # EXPERIMENTAL: POST /api/v1/control/standby switches the rectifier output off (01 32)
-        cv.Optional(CONF_ALLOW_STANDBY, default=False): cv.boolean,
-        # TEST ONLY: POST /api/v1/control/emergency-off|-clear (01 31 = 01 / 00)
-        cv.Optional(CONF_ALLOW_EMERGENCY_TEST, default=False): cv.boolean,
+        # POST /api/v1/control/power-off|power-on (01 31 = 01 / 00)
+        cv.Optional(CONF_ALLOW_POWER_CONTROL, default=False): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -84,5 +81,4 @@ async def to_code(config):
     cg.add(var.set_publish_interval(config[CONF_PUBLISH_INTERVAL].total_milliseconds))
     cg.add(var.set_firmware_version(config[CONF_FIRMWARE_VERSION]))
     cg.add(var.set_allow_settings_writes(config[CONF_ALLOW_SETTINGS_WRITES]))
-    cg.add(var.set_allow_standby(config[CONF_ALLOW_STANDBY]))
-    cg.add(var.set_allow_emergency_test(config[CONF_ALLOW_EMERGENCY_TEST]))
+    cg.add(var.set_allow_power_control(config[CONF_ALLOW_POWER_CONTROL]))

@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.5.1";
+const UI_VERSION = "0.6.0";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -58,16 +58,13 @@ main{display:grid;gap:14px;padding:14px;grid-template-columns:repeat(3,minmax(0,
 .ctl{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 #ctl-btn{display:flex;gap:8px}
 #ctl-btn .act{flex:1 1 0;min-width:0;white-space:nowrap}
-.act.off{background:none;border-color:var(--red);color:var(--red)}
-.card.emg{--accent:var(--red)}
-.emg .row{display:flex;gap:8px;margin-top:10px}.emg .row .act{flex:1 1 0;min-width:0;white-space:nowrap}
-.emg p{margin:0 0 6px;font-size:13px;color:var(--mute)}
-.emg #e-last{font-size:13px;margin-top:8px;font-weight:600}
+.pill.pwr{cursor:pointer;font-weight:700;color:var(--red);border-color:var(--red)}
+.pill.pwr.on{color:var(--green);border-color:var(--green)}
+.pill.pwr:disabled{opacity:.45;cursor:default}
 .ctl .msg{flex:1 1 260px;font-size:13.5px}
 .ctl .msg b{display:block;font-size:14.5px}
 .ctl .msg span{color:var(--mute)}
-.card.ctlc{--accent:var(--offline)}.card.ctlc.polling{--accent:var(--green)}.card.ctlc.problem{--accent:var(--amber)}
-.card.ctlc.trip{--accent:var(--red);background:color-mix(in srgb,var(--red) 10%,var(--card))}
+.card.ctlc{--accent:var(--red);background:color-mix(in srgb,var(--red) 10%,var(--card))}
 .act{font:inherit;font-weight:700;font-size:14px;padding:9px 14px;border-radius:10px;border:1px solid transparent;cursor:pointer;min-height:42px}
 .act.go{background:var(--green);color:#fff}.act.stop{background:var(--red);color:#fff}
 .act.ghost{background:none;border-color:var(--line);color:var(--fg);font-weight:600}
@@ -201,21 +198,13 @@ function buildPage() {
   <div class="pills">
     <span id="state" class="pill">Connecting…</span>
     <button id="theme" class="pill btn" aria-label="Theme"></button>
+    <button id="pwr" class="pill btn pwr" hidden>Power off</button>
   </div>
 </header>
 <div id="toast" hidden></div>
 <main>
-  <section id="ctl" class="card ctlc wide"><div class="ctl"><div class="msg" id="ctl-msg"><b>Connecting…</b></div>
+  <section id="ctl" class="card ctlc wide" hidden><div class="ctl"><div class="msg" id="ctl-msg"></div>
     <div id="ctl-btn"></div></div></section>
-
-  <section class="card emg wide" id="emg-card" hidden>
-    <div class="titlebar"><div class="title">Emergency shutdown test (01 31)</div><span class="badge bad">test</span></div>
-    <p>Test firmware only. Power the gateway from USB with the buck converter disconnected.</p>
-    ${kv([["Output", "e-out", "V"], ["Ready", "e-ready"], ["Alarm word (bytes 4..7)", "e-bits"], ["Alarm bits set", "e-decode"]])}
-    <div class="row"><button class="act ghost" id="b-e-clear">Send 00 (clear)</button>
-      <button class="act off" id="b-e-off">Emergency off</button></div>
-    <div id="e-last"></div>
-  </section>
 
   <section class="card in">
     <div class="titlebar"><div class="title">Input</div><span class="badge" id="in-badge">AC</span></div>
@@ -375,88 +364,57 @@ function confirmDlg(opts) {
 
 // ---------------------------------------------------------------- render
 const STATE = {
-  released: ["Released", ""], holdoff: ["Waiting", "info"], starting: ["Starting", "info"], online: ["Online", "ok"],
+  tripped: ["Tripped", "bad"], holdoff: ["Waiting", "info"], starting: ["Starting", "info"], online: ["Online", "ok"],
   stale: ["Stale", "warn"], bus_off: ["Bus-off", "bad"], trip: ["OV TRIP", "bad"],
   offline: ["No connection", "bad"], error: ["API error", "bad"],
 };
-function setState(key) {
+function setState(key, why = "") {
   const [t, c] = STATE[key] || [key, ""];
   const el = $("state");
   el.textContent = t;
   el.className = `pill${c ? ` ${c}` : ""}`;
+  el.title = why;
+}
+function stateWhy(can) {
+  const h = can.startup_holdoff || {};
+  return {
+    holdoff: `Start-up hold-off: nothing is sent until the rectifier has been heard for ${(h.required_ms || 0) / 1000} s` +
+      (h.heard_ms == null ? " (not heard yet)." : ` (${Math.floor(h.heard_ms / 1000)} s so far).`),
+    starting: "Waiting for the first telemetry.",
+    online: `Polling every ${can.poll_interval_ms / 1000} s: telemetry is current.`,
+    stale: `No complete telemetry for over ${can.stale_ms / 1000} s: check wiring, termination and rectifier power.`,
+    bus_off: "CAN controller bus-off: it recovers by itself; check wiring and termination.",
+  }[can.state] || "";
 }
 
+// The control card only appears for a latched over-voltage trip.
 let ctlKey = "";
 function renderControl(st) {
-  const can = st.can, c = st.control;
-  let key, cls, msg, btn;
-  if (c.overvoltage_trip) {
-    key = "trip"; cls = "trip";
-    msg = `<b>⚠ Over-voltage trip: output read ${fmt(c.overvoltage_trip_v, 2)} V (trip above ${fmt(c.overvoltage_trip_threshold_v, 1)} V)</b>
-      <span>The gateway released at once and transmits nothing; the rectifier returns to its offline values. Check the output with a meter and find the cause before clearing.</span>`;
-    btn = `<button class="act stop" id="b-clear">Clear trip</button>`;
-  } else if (c.release_latched) {
-    key = "released"; cls = "";
-    msg = `<b>Released: the gateway transmits nothing on CAN</b>
-      <span>The rectifier runs on its stored offline settings. ${can.rectifier_seen ? `Broadcasts seen, last ${fmtAge(can.last_rx_age_ms)} ago.` : "No rectifier frames seen yet."}</span>`;
-    btn = `<button class="act go" id="b-rearm">Start polling</button>`;
-  } else {
-    key = `polling-${can.state}`;
-    cls = can.state === "online" || can.state === "holdoff" ? "polling" : "problem";
-    const h = can.startup_holdoff || {};
-    const why = {
-      holdoff: `Start-up hold-off: nothing is sent until the rectifier has been heard for ${(h.required_ms || 0) / 1000} s` +
-        (h.heard_ms == null ? " (not heard yet)." : ` (${Math.floor(h.heard_ms / 1000)} s so far).`),
-      starting: "Waiting for the first telemetry.",
-      online: "Telemetry is current.",
-      stale: `No complete telemetry for over ${can.stale_ms / 1000} s: check wiring, termination and rectifier power.`,
-      bus_off: "CAN controller bus-off: it recovers by itself; check wiring and termination.",
-    }[can.state] || "";
-    msg = can.state === "holdoff"
-      ? `<b>Waiting for the rectifier to finish starting</b><span>${why}</span>`
-      : `<b>Polling every ${can.poll_interval_ms / 1000} s</b><span>${why}</span>`;
-    btn = `<button class="act stop" id="b-release">Release</button>`;
-  }
-  if (c.standby === "enabled") {  // experimental: needs polling with live telemetry
-    const ok = !c.release_latched && !c.overvoltage_trip && can.state === "online";
-    btn += `<button class="act off" id="b-standby" ${ok ? "" : "disabled"}
-      title="${ok ? "Switch the rectifier output off (experimental)" : "Needs polling with live telemetry"}">Power off</button>`;
-  }
-  $("ctl").className = `card ctlc wide ${cls}`;
-  $("ctl-msg").innerHTML = msg;
-  if (key !== ctlKey) {
-    ctlKey = key;
-    $("ctl-btn").innerHTML = btn;
-    $("b-rearm")?.addEventListener("click", doRearm);
-    $("b-release")?.addEventListener("click", doRelease);
-    $("b-clear")?.addEventListener("click", doClearTrip);
-    $("b-standby")?.addEventListener("click", doStandby);
+  const c = st.control;
+  $("ctl").hidden = !c.overvoltage_trip;
+  if (!c.overvoltage_trip) { ctlKey = ""; return; }
+  $("ctl-msg").innerHTML = `<b>⚠ Over-voltage trip: output read ${fmt(c.overvoltage_trip_v, 2)} V (trip above ${fmt(c.overvoltage_trip_threshold_v, 1)} V)</b>
+    <span>The gateway stopped all CAN transmissions at once; the rectifier returns to its offline values. Check the output with a meter and find the cause before clearing.</span>`;
+  if (ctlKey !== "trip") {
+    ctlKey = "trip";
+    $("ctl-btn").innerHTML = `<button class="act stop" id="b-clear">Clear trip</button>`;
+    $("b-clear").addEventListener("click", doClearTrip);
   }
 }
 
-// Alarm word bits (Huawei CAN protocol guide, Appendix A) seen on my unit so far.
-const ALARM_BITS = { 3: "protection shutdown", 9: "module shut down", 15: "CAN quality poor",
-  17: "input undervoltage", 29: "input power failure" };
-function renderEmergency(st, t) {
-  const card = $("emg-card"), c = st.control, can = st.can;
-  card.hidden = c.emergency_test !== "enabled";
-  if (card.hidden) return;
-  const polling = !c.release_latched && !c.overvoltage_trip;
-  $("b-e-clear").disabled = !polling;
-  $("b-e-off").disabled = !(polling && can.state === "online");
-  $("e-out").textContent = t?.output_voltage_v == null ? "—" : fmt(t.output_voltage_v, 2);
-  $("e-ready").textContent = t?.ready === true ? "yes" : t?.ready === false ? "no" : "—";
-  const sb = t?.status_bits;
-  if (sb) {
-    const w = parseInt(sb.slice(-8), 16);
-    const set = [];
-    for (let b = 0; b < 32; b++) if (w & (1 << b)) set.push(ALARM_BITS[b] ? `${b} ${ALARM_BITS[b]}` : `${b}`);
-    $("e-bits").textContent = sb.slice(-8);
-    $("e-decode").textContent = set.length ? set.join(", ") : "none";
-  } else {
-    $("e-bits").textContent = "—";
-    $("e-decode").textContent = "—";
-  }
+// Header power button: Power off while the output runs, Power on while the rectifier reports
+// "module shut down" (alarm bit 9).
+let powerBusy = false;
+function renderPower(st) {
+  const b = $("pwr"), c = st?.control, can = st?.can;
+  b.hidden = !c || c.power_control !== "enabled";
+  if (b.hidden) return;
+  const on = c.output_shut_down === true;
+  b.textContent = on ? "Power on" : "Power off";
+  b.className = `pill btn pwr${on ? " on" : ""}`;
+  b.dataset.on = on ? "1" : "";
+  b.disabled = powerBusy || c.overvoltage_trip || !(on || can.state === "online");
+  b.title = b.disabled && !powerBusy ? "Needs live telemetry" : on ? "Switch the rectifier output back on" : "Switch the rectifier output off";
 }
 
 const T_DEC = {
@@ -509,7 +467,7 @@ function renderSettings(s) {
   if (!s.writes_enabled) badge = ["writes disabled", ""];
   else if (s.command.unresolved) badge = ["unknown outcome", "bad"];
   else if (s.writable) badge = ["adjustable", "ok"];
-  else badge = ["start polling to adjust", "warn"];
+  else badge = ["needs live telemetry", "warn"];
   setBadge("set-badge", ...badge);
   const busy = s.command.state === "queued" || s.command.state === "sent";
   $("cur-apply").disabled = !s.writable || busy || pending;
@@ -595,9 +553,9 @@ async function refresh() {
   try {
     const [st, t, s] = await Promise.all([api("/api/v1/status"), api("/api/v1/telemetry"), api("/api/v1/settings")]);
     lastStatus = st;
-    setState(st.control.overvoltage_trip ? "trip" : st.can.state);
+    setState(st.control.overvoltage_trip ? "trip" : st.can.state, stateWhy(st.can));
     renderControl(st);
-    renderEmergency(st, t);
+    renderPower(st);
     renderTelemetry(t, st);
     renderSettings(s);
     renderCan(st);
@@ -610,6 +568,7 @@ async function refresh() {
     }
   } catch (e) {
     setState(e.status ? "error" : "offline");
+    $("pwr").disabled = true;
     renderTelemetry(null, lastStatus);
   } finally {
     setTimeout(refresh, POLL_MS);
@@ -679,73 +638,38 @@ async function runProbe() {
   } catch (e) { toast(`Probe: ${e.message}`, "bad"); }
 }
 
-async function doRearm() {
-  const okd = await confirmDlg({
-    title: "Start polling the rectifier?",
-    body: `<p>The gateway requests telemetry once per second. This puts the rectifier in <b>online mode</b>.</p>
-      <ul><li>The references say online values start from the stored defaults; on this unit, entry was measured with no
-      voltage change (48.1 V).</li>
-      <li>If the output reads above 48.8 V the gateway releases at once and latches a trip. That is a last line of
-      defence, not protection.</li></ul>`,
-    ack: "I know what is connected to the rectifier output.", ok: "Start polling",
-  });
-  if (!okd) return;
-  try { await post("/api/v1/control/rearm", { confirm: true }); toast("Polling started", "ok"); }
-  catch (e) { toast(`Not started: ${e.message}`, "bad"); }
-}
-
-async function doRelease() {
-  try { await post("/api/v1/control/release"); toast("Released: CAN transmissions stopped", "info"); }
-  catch (e) { toast(`Release failed: ${e.message}`, "bad", 10000); }
-}
-
-async function doStandby() {
-  const okd = await confirmDlg({
-    title: "Power off the rectifier?",
-    body: `<p><b>Experimental.</b> The gateway sends standby (register 01 32). The rectifier output switches off.</p>
-      <ul><li>This gateway runs from that output, so it switches off too and cannot switch the rectifier back on.</li>
-      <li>A mains power cycle of the rectifier brings both back.</li></ul>`,
-    ack: "Everything on the rectifier output may lose power now.", ok: "Power off", okClass: "stop",
-  });
-  if (!okd) return;
-  try { await post("/api/v1/control/standby", { confirm: true }); toast("Standby acknowledged: the output switches off", "info", 10000); }
-  catch (e) { toast(`Standby: ${e.message}`, "bad", 10000); }
-}
-
-async function doEmergency(off) {
-  const okd = await confirmDlg(off ? {
-    title: "Emergency shutdown (01 31 = 01)?",
-    body: `<p><b>Test only.</b> The rectifier output should switch off. Nobody documents how long it stays off on an R4850G2.</p>
-      <ul><li>If this gateway runs from the rectifier output, it switches off too and cannot send 01 31 = 00.</li>
-      <li>The way back: Send 00 (clear) from here, or a mains power cycle.</li></ul>`,
-    ack: "The gateway runs from USB and nothing important is on the output.", ok: "Emergency off", okClass: "stop",
+async function doPower() {
+  const on = $("pwr").dataset.on === "1";
+  const okd = await confirmDlg(on ? {
+    title: "Power the rectifier back on?",
+    body: `<p>The gateway sends 01 31 = 00. The output switches back on at the stored offline voltage.</p>`,
+    ack: "I know what is connected to the rectifier output.", ok: "Power on",
   } : {
-    title: "Send 01 31 = 00?",
-    body: `<p><b>Test only.</b> 00 is the default value.</p>
-      <ul><li>On a running rectifier it should change nothing. A refusal means my unit doesn't support 01 31.</li>
-      <li>After an emergency shutdown it should switch the output back on, at the stored offline voltage.</li>
-      <li>During the start-up hold-off this ends the hold-off and starts polling first.</li></ul>`,
-    ack: "I know what is connected to the rectifier output.", ok: "Send 00",
+    title: "Power off the rectifier?",
+    body: `<p>The gateway sends 01 31 = 01. The output switches off and stays off.</p>
+      <ul><li>This gateway runs from that output, so it switches off too.</li>
+      <li>To bring both back: switch the rectifier off at the mains for about 30 s, then on again.</li></ul>`,
+    ack: "Everything on the rectifier output loses power now.", ok: "Power off", okClass: "stop",
   });
   if (!okd) return;
-  const name = off ? "Emergency off" : "01 31 = 00";
-  const stamp = new Date().toLocaleTimeString();
-  toast(`Sending ${name}…`, "info", 8000);
+  const name = on ? "Power on" : "Power off";
+  powerBusy = true;
+  $("pwr").disabled = true;
+  toast(`${name}: sending…`, "info", 8000);
   try {
-    const r = await post(`/api/v1/control/emergency-${off ? "off" : "clear"}`, { confirm: true });
+    const r = await post(`/api/v1/control/power-${on ? "on" : "off"}`, { confirm: true });
     toast(`${name}: ${r.message}`, "ok", 10000);
-    $("e-last").textContent = `${stamp} ${name}: ${r.result}, ACK byte 0 = ${r.ack_byte0 ?? "—"}`;
   } catch (e) {
     toast(`${name}: ${e.message}`, "bad", 10000);
-    $("e-last").textContent = `${stamp} ${name}: ${e.body?.result ?? e.status ?? "error"}` +
-      (e.body?.ack_byte0 ? `, ACK byte 0 = ${e.body.ack_byte0}` : "") + ` (${e.message})`;
+  } finally {
+    powerBusy = false;
   }
 }
 
 async function doClearTrip() {
   const okd = await confirmDlg({
     title: "Clear the over-voltage trip?",
-    body: "<p>The gateway stays released. Polling needs a separate Start.</p>", ok: "Clear trip", okClass: "stop",
+    body: "<p>Polling resumes at once. If the output still reads above 48.8 V it trips again.</p>", ok: "Clear trip", okClass: "stop",
   });
   if (!okd) return;
   try { await post("/api/v1/control/clear-trip", { confirm: true }); } catch (e) { toast(`Not cleared: ${e.message}`, "bad"); }
@@ -753,6 +677,5 @@ async function doClearTrip() {
 
 buildPage();
 $("can-det").addEventListener("toggle", () => { if (lastStatus) renderCan(lastStatus); });
-$("b-e-clear").addEventListener("click", () => doEmergency(false));
-$("b-e-off").addEventListener("click", () => doEmergency(true));
+$("pwr").addEventListener("click", doPower);
 refresh();

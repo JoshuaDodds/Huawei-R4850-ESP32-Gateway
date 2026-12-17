@@ -7,17 +7,17 @@
 #   SN65HVD230 CANH/CANL <-> rectifier CAN-H/CAN-L (twisted pair)
 #
 # Safety baseline of this firmware:
-#   - Boots RELEASED on first boot: no CAN transmissions until "Start polling" (rearm) in the UI
-#     or POST /api/v1/control/rearm. The release latch is persisted across reboots.
-#   - Every boot: listen-only until the rectifier has been heard for 20 s (start-up hold-off).
-#   - While polling: telemetry request every second, info + E-label once. Settings only on a
-#     confirmed request (offline + online pair); voltage is capped at 48.0 V in the encoder.
-#   - Output above 48.8 V: release at once and latch a trip. No raw CAN endpoint.
+#   - Every boot: listen-only until the rectifier has been heard for 20 s (start-up hold-off),
+#     then it polls: telemetry request every second, info + E-label once.
+#   - Settings only on a confirmed request (offline + online pair); voltage is capped at 48.0 V
+#     in the encoder. Power off / on (01 31) only on a confirmed request.
+#   - Output above 48.8 V: listen-only at once and latch a trip (stored across reboots) until it
+#     is cleared. No raw CAN endpoint.
 
 substitutions:
   name: huawei-gateway
   # Project version, kept equal to ../VERSION by tools/bump_version.py. Shown in the UI footer.
-  version: "0.5.1"
+  version: "0.6.0"
   can_tx_pin: GPIO4
   can_rx_pin: GPIO5
   # "true" builds a strictly passive image: the CAN controller never leaves listen-only, so it
@@ -88,7 +88,7 @@ web_server:
 
 # CAN: on-chip TWAI, 125 kbit/s classic frames with 29-bit IDs, ESP-IDF 6 node API (inside the
 # component: ESPHome's esp32_can uses the legacy driver, which ESP-IDF 6.1 lacks on the C5).
-# Released: listen-only (no TX, no ACK). Polling: normal mode.
+# Tripped or holding off: listen-only (no TX, no ACK). Polling: normal mode.
 huawei_r4850:
   id: psu
   tx_pin: ${can_tx_pin}
@@ -103,12 +103,9 @@ huawei_r4850:
   # Current-limit / voltage settings over the API (written offline + online together).
   # The 48.0 V voltage cap is compiled into the encoder and applies regardless.
   allow_settings_writes: true
-  # EXPERIMENTAL: "Power off rectifier" (standby, 01 32). The gateway switches off with the
-  # output; the rectifier switches back on by itself about a minute later.
-  allow_standby: true
-  # TEST ONLY: emergency shutdown (01 31 = 01) and its default (01 31 = 00), to see how my unit
-  # behaves. Run the gateway from USB with the buck converter disconnected while testing.
-  allow_emergency_test: true
+  # Power off / on (01 31 = 01 / 00). Off stays off without CAN; the gateway runs from the
+  # output and switches off with it, and a mains power cycle (about 30 s off) brings both back.
+  allow_power_control: true
 
 sensor:
   - platform: huawei_r4850

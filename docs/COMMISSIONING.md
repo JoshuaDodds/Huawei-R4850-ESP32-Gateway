@@ -21,33 +21,30 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 
 | Situation | Behaviour |
 |---|---|
-| First boot (nothing stored) | Released: the CAN controller is listen-only and sends nothing, not even ACK bits |
-| Every boot | Start-up hold-off: listen-only until the rectifier has been heard for 20 s without a gap over 2 s (and not reporting "not ready"), then the release latch applies. Settings are refused with 503 meanwhile |
+| Every boot | Start-up hold-off: the CAN controller is listen-only (sends nothing, not even ACK bits) until the rectifier has been heard for 20 s without a gap over 2 s (and not reporting "not ready"). Settings are refused with 503 meanwhile |
+| After the hold-off | Polls: the telemetry request every second, plus info and E-label once. Never sends a setting by itself |
 | Rectifier silent for 10 s | Stops transmitting and holds off again until it has been heard for 20 s |
-| Release (UI button or API) | Stops all CAN transmissions at once. Stored across reboots. The rectifier returns to offline after ~60 s |
-| Start polling (UI or API, confirmed) | Sends the telemetry request every second, plus info and E-label once. Never sends a setting |
-| Output above 48.8 V | Releases at once and latches an over-voltage trip (stored across reboots). Polling stays blocked until I clear the trip |
+| Output above 48.8 V | Listen-only at once and latches an over-voltage trip (stored across reboots). The rectifier returns to offline after ~60 s. Polling resumes only when I clear the trip |
 | Settings change (UI or API, confirmed) | Writes offline, then the same online value; waits for each ACK. No retries; no answer = unknown outcome, further writes blocked until I acknowledge it |
-| Power off (UI or API, confirmed; experimental) | Sends standby (01 32 = 01) once. The output switches off, and the gateway with it. The rectifier switches back on by itself about 66 s later |
-| Emergency off / Send 00 (test card, confirmed; test firmware only) | Sends 01 31 = 01 or 01 31 = 00 once |
+| Power off (header button or API, confirmed) | Sends 01 31 = 01 once. The output switches off and stays off, and the gateway with it. Mains off for about 30 s, then on, brings both back |
+| Power on (header button while bit 9 is set, or API, confirmed) | Sends 01 31 = 00 once. The output comes back at the stored offline voltage. Only reachable when the gateway has another power source |
 | Wi-Fi lost | Keeps polling on CAN, sends nothing else |
 | CAN lost / bus-off | Telemetry goes stale, writes are refused; the controller recovers by itself with backoff |
-| Gateway reboot | Restores the release latch and trip; never replays a setting |
+| Gateway reboot | Restores the trip; never replays a setting |
 | Rectifier output off | The gateway is powered from it, so it is off too |
 
 ## First bring-up on a rectifier
 
-1. Flash the factory image ([DEVELOPMENT.md](DEVELOPMENT.md)). The gateway starts released.
-2. Open the UI and expand *CAN bus & diagnostics*. The rectifier's broadcasts must show up under
+1. Disconnect anything valuable from the rectifier output and put a meter on it.
+2. Flash the factory image ([DEVELOPMENT.md](DEVELOPMENT.md)). The gateway polls after the
+   start-up hold-off.
+3. Open the UI and expand *CAN bus & diagnostics*. The rectifier's broadcasts must show up under
    *IDs seen* (0x1001117E, 0x100011FE). If not, check wiring and CAN-H/L.
-3. Disconnect anything valuable from the rectifier output and put a meter on it.
-4. **Start polling.** The first poll goes out after the start-up hold-off. Online mode keeps the
-   voltage the rectifier runs at: its stored offline voltage, 53.5 V on a rectifier with factory
-   settings. Check the meter, and the output voltage in the UI.
+4. Online mode keeps the voltage the rectifier runs at: its stored offline voltage, 53.5 V on a
+   rectifier with factory settings. Check the meter, and the output voltage in the UI.
 5. If the stored voltage is not 48.0 V, press **Write 48.00 V** (offline and online), then set the
    current limit. Check that *In effect* matches and the meter reads about 48 V.
-6. Release, wait over 60 s, and check the meter again (offline mode). Power-cycle the mains and
-   check again.
+6. Power-cycle the mains and check the meter again.
 
 ## My results (R4850G2 EN1MRC5G1A1, manufactured 2014-04-29)
 
@@ -64,7 +61,9 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | 2026-12-16 | Mains power cycles: gateway released, or gateway unpowered during power-up | Meter: 46.11 V for a few seconds, then 48.11 V |
 | 2026-12-16 | Two mains power cycles with the start-up hold-off (v0.3.1): one immediate, one after 2 min off | Meter: 46 V briefly, then 48.11 V. First gateway reading 48.11–48.13 V, no settings written. Bit 15 set for about 4 s after the first poll, then clear. 0 bus errors |
 | 2026-12-16 | Mains off, gateway polling (v0.3.1) | The rectifier answers while the output falls from 48 V to about 13 V over about 8 s, with bits 3, 9, 17 and 29 set (protection shutdown, shut down, input undervoltage, input power failure). Then the gateway loses power |
-| 2026-12-16 | Power off (standby, v0.4.2), four times, gateway on the buck converter | Each ACKed `01 32 00 01 00 00 00 00`. The output fell to 0 V within about 9 s and the gateway lost power. The rectifier switched back on by itself about 66 s after the gateway's last CAN frame, at 48.13 V. The gateway then held off, polled and sent no command |
+| 2026-12-16 | Standby (01 32 = 01, v0.4.2), four times, gateway on the buck converter | Each ACKed `01 32 00 01 00 00 00 00`. The output fell to 0 V within about 9 s and the gateway lost power. The rectifier switched back on by itself about 66 s after the gateway's last CAN frame, at 48.13 V. The gateway then held off, polled and sent no command. Not usable as a power off while the gateway runs from the output |
+| 2026-12-17 | 01 31 = 00, then 01 31 = 01 (v0.5.1), gateway on USB | 00 on a running unit: acknowledged, no change. 01: acknowledged, the output switched off. 00: the output came back, never above the stored setpoint |
+| 2026-12-17 | 01 31 = 01, gateway on the buck converter | The output switched off and stayed off after the gateway lost power, with the red LED on. Mains off for about 30 s, then on: the output came back |
 
 I stored my offline voltage of 48 V with r4850.c (`-s`) before this gateway existed. With those
 stored values, 0x76 reads 50.0 A.

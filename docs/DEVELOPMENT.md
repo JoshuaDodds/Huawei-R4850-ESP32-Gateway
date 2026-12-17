@@ -13,7 +13,7 @@ esphome/huawei-gateway.yaml      device config: board, pins, Wi-Fi, OTA, web ser
 esphome/secrets.example.yaml     template; copy to esphome/secrets.yaml (git-ignored)
 esphome/components/huawei_r4850/
   protocol.h                     pure codec: IDs, frame validation, telemetry, info, settings encode (48.0 V cap), ACK
-  controller.h/.cpp              pure service: polling, reads, settings commands, release latch, trip, counters
+  controller.h/.cpp              pure service: polling, reads, settings and power commands, hold-off, trip, counters
   json_body.h                    pure parser for the flat JSON request bodies
   twai_transport.h/.cpp          ESP-IDF 6.1 TWAI node API (esp_twai.h): ISR -> queue, listen-only / normal, bus-off recovery
   huawei_r4850.h/.cpp            ESPHome glue: mutex, flash preferences, entities, REST API
@@ -66,7 +66,7 @@ git config core.hooksPath .githooks                     # version-bump + host-te
 4. After the reboot the gateway joins the Wi-Fi from `secrets.yaml`. If it can't, it starts the
    hotspot `Huawei-Gateway` (password `ap_password`) after 60 s, with a captive portal for new
    Wi-Fi credentials.
-5. Open `http://huawei-gateway.local/` (or its IP). There is no login. On first boot the gateway is released: see [COMMISSIONING.md](COMMISSIONING.md).
+5. Open `http://huawei-gateway.local/` (or its IP). There is no login. See [COMMISSIONING.md](COMMISSIONING.md) for the first bring-up.
 
 ## Updates
 

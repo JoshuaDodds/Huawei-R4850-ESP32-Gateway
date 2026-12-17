@@ -115,7 +115,7 @@ enum class CmdState : uint8_t { IDLE, QUEUED, SENT, OK, REJECTED, TIMEOUT, NOT_S
 const char *cmd_state_str(CmdState s);
 inline bool cmd_finished(CmdState s) { return s != CmdState::QUEUED && s != CmdState::SENT; }
 
-enum class CmdKind : uint8_t { SETTING, STANDBY, EMERGENCY };
+enum class CmdKind : uint8_t { SETTING, POWER };
 
 struct Command {
   uint32_t seq{0};
@@ -186,12 +186,10 @@ class Controller {
   SubmitResult submit(proto::Setting s, double value, uint32_t now, uint32_t *seq_out = nullptr,
                       proto::EncodeError *enc_out = nullptr);
   const Command &command() const { return cmd_; }
-  // EXPERIMENTAL: one standby command (01 32 = 01), same gates and ACK handling as a setting.
-  SubmitResult submit_standby(uint32_t now, uint32_t *seq_out = nullptr);
-  // TEST ONLY: one emergency shutdown command (01 31 = 01 shutdown, 00 default), same gates.
-  SubmitResult submit_emergency(bool shutdown, uint32_t now, uint32_t *seq_out = nullptr);
-  // Ends the start-up hold-off now (for the 01 31 = 00 test while the output is off, when the
-  // rectifier reports "not ready" and the hold-off would never end). Polling starts at once.
+  // One power command (01 31 = 01 off, 00 on), same gates and ACK handling as a setting.
+  SubmitResult submit_power(bool off, uint32_t now, uint32_t *seq_out = nullptr);
+  // Ends the start-up hold-off now (for power on while the output is off, when the rectifier
+  // may report "not ready" and the hold-off would never end). Polling starts at once.
   bool end_holdoff(uint32_t now);
   bool unresolved() const {
     return !cmd_.cleared && (cmd_.state == CmdState::TIMEOUT || cmd_.state == CmdState::MISMATCH);

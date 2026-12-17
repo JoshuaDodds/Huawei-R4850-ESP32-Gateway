@@ -34,13 +34,10 @@ except where they say "illustrative".
 | POST | `/api/v1/settings` | `{"current_a":x,"confirm":true}` or `{"voltage_v":48.0,"confirm":true}`: write offline, then online |
 | POST | `/api/v1/settings/clear-unresolved` | `{"confirm":true}`: acknowledge a command whose outcome is unknown |
 | GET | `/api/v1/info` | Rectifier identity: nominal current, serial, versions, E-label |
-| GET | `/api/v1/status` | Firmware, uptime, Wi-Fi, control latch, CAN health, counters, IDs seen |
-| POST | `/api/v1/control/release` | Latch release: stop **all** CAN transmissions. No body, always available |
-| POST | `/api/v1/control/rearm` | `{"confirm":true}`: start polling. Never replays a setting. 409 while a trip is latched |
-| POST | `/api/v1/control/standby` | **Experimental.** `{"confirm":true}`: switch the rectifier output off (01 32 = 01). The gateway switches off with it |
-| POST | `/api/v1/control/emergency-off` | **Test only.** `{"confirm":true}`: send 01 31 = 01 (emergency shutdown) |
-| POST | `/api/v1/control/emergency-clear` | **Test only.** `{"confirm":true}`: send 01 31 = 00 (the default) |
-| POST | `/api/v1/control/clear-trip` | `{"confirm":true}`: clear a latched over-voltage trip (only while released; does not rearm) |
+| GET | `/api/v1/status` | Firmware, uptime, Wi-Fi, control state, power state, CAN health, counters, IDs seen |
+| POST | `/api/v1/control/power-off` | `{"confirm":true}`: switch the rectifier output off (01 31 = 01). The gateway switches off with it |
+| POST | `/api/v1/control/power-on` | `{"confirm":true}`: switch the output back on (01 31 = 00) |
+| POST | `/api/v1/control/clear-trip` | `{"confirm":true}`: clear a latched over-voltage trip; polling resumes |
 | POST | `/api/v1/diag/probe-settings` | `{"confirm":true}`: ask the rectifier to read 01 00/01/03/04 (0x82, read-only). Results in `/info` |
 | POST | `/api/v1/energy/reset` | Reset the Ah / Wh counters |
 
@@ -64,8 +61,8 @@ From my unit (no load):
 }
 ```
 
-- A field is `null` when never received, older than `stale_timeout` (3000 ms), or while
-  released. A missing value is never sent as zero.
+- A field is `null` when never received, older than `stale_timeout` (3000 ms), or while an
+  over-voltage trip is latched. A missing value is never sent as zero.
 - `valid`: output voltage, output current and input voltage are all fresh and the gateway is
   polling. `age_ms`: age of the oldest of those three.
 - `output_current_a` is register 0x81 (fast); `output_current_filtered_a` is 0x82 (slow).
@@ -76,8 +73,8 @@ From my unit (no load):
 - `status_bits`: bytes 2..7 of the 01 83 frame that ends each telemetry set, as hex (all zero is
   normal). Bytes 4..7 are the 32-bit alarm/status word of Huawei's CAN protocol guide,
   Appendix A (in patagonaa's repository), e.g. `00008000` = bit 15, CAN communication quality
-  poor. The emergency test card in the UI lists the bits that are set.
-- `state`: `released`, `holdoff`, `starting`, `online`, `stale`, `bus_off`.
+  poor; bit 9 (`00000200`) = module shut down, set while the output is switched off.
+- `state`: `holdoff`, `starting`, `online`, `stale`, `bus_off`, `tripped`.
 
 ### Settings
 
@@ -121,7 +118,8 @@ error status 0x21 and zeros (probed on my unit, 2026-12-16). So:
 
 The values above are illustrative. `source`: `acknowledged` (this boot), `remembered`
 (acknowledged before a reboot), `null` (not set through this gateway). Online values are
-forgotten on release, because the rectifier returns to offline. `writable` is true when a write
+forgotten when the gateway stops talking (trip, or the rectifier silent for 10 s), because the
+rectifier returns to offline. `writable` is true when a write
 would be accepted now: writes enabled, polling, valid telemetry, no trip, nothing unresolved.
 
 #### POST /api/v1/settings
@@ -156,7 +154,7 @@ Response (200):
 |---|---|---|
 | 400 | `bad_body`, `one_setting`, `bad_value`, `confirm_required` | Malformed request: nothing sent |
 | 403 | `writes_disabled` | Build has `allow_settings_writes: false` |
-| 409 | `released`, `overvoltage_trip_latched`, `busy`, `unresolved_command` | Not possible now: nothing sent |
+| 409 | `tripped`, `busy`, `unresolved_command` | Not possible now: nothing sent |
 | 422 | `invalid_value` (`above_hard_voltage_limit`, `below_range`, `above_range`, ...) | Refused by the encoder: nothing sent |
 | 422 | result `rejected` | The rectifier refused: nothing changed |
 | 502 | result `mismatch` | Acknowledged with another value: outcome unknown |
@@ -202,10 +200,10 @@ numbers replaced):
   "firmware": {"name": "huawei-r4850-gateway", "version": "0.3.0", "esphome": "2026.12.0"},
   "uptime_s": 3600,
   "wifi": {"connected": true, "ssid": "...", "rssi_dbm": -39, "ip": "192.0.2.10"},
-  "control": {"state": "polling", "release_latched": false, "latch_source": "stored",
-              "overvoltage_trip": false, "overvoltage_trip_v": null,
+  "control": {"state": "polling", "overvoltage_trip": false, "overvoltage_trip_v": null,
               "voltage_hard_max_v": 48.0, "overvoltage_trip_threshold_v": 48.8,
-              "settings_writes": "enabled", "policy": "hold"},
+              "settings_writes": "enabled", "power_control": "enabled", "output_shut_down": false,
+              "policy": "hold"},
   "can": {"state": "online", "bitrate": 125000, "controller": "normal", "controller_failed": false,
           "error_state": "active", "bus_off": false, "tx_error_counter": 0, "rx_error_counter": 0,
           "bus_errors": 0, "tx_failed": 0, "rx_dropped": 0, "bus_off_recoveries": 0,
@@ -221,77 +219,61 @@ numbers replaced):
 }
 ```
 
-- `latch_source`: `default` when no latch was stored (first boot), `stored` otherwise.
+- `state`: `polling`, or `tripped` while an over-voltage trip is latched.
+- `output_shut_down`: alarm bit 9 (module shut down) from the latest telemetry; `null` without
+  live telemetry.
 - `foreign_tx_ids` counts frames carrying this gateway's own TX IDs. Non-zero means another
   controller is on the bus.
 - `ids` lists the last 16 distinct IDs with their last payload.
 - `startup_holdoff`: `active` while the gateway waits; `heard_ms` is how long the rectifier has
   been heard without a gap (`null` if not); `required_ms` is the configured hold-off.
 
-### Release latch
+### Polling, hold-off and trip
 
-- **First boot (nothing stored): released.** The gateway transmits nothing.
-- The latch is stored on every change and restored at boot. Rearm is explicit.
-- Released means no polls, reads, settings or keepalive. The TWAI controller is **listen-only**:
-  no frames, ACK bits or error frames. It still sees what the rectifier broadcasts. Within about
-  60 s the rectifier returns to its offline values.
-- **Over-voltage trip:** an output reading above 48.8 V releases at once and latches, across
-  reboots. Rearm returns `409 overvoltage_trip_latched` until `clear-trip`, which works only
-  while released and does not rearm.
-- **Start-up hold-off:** after every boot the controller is listen-only, whatever the latch
-  says, until the rectifier has been heard for 20 s (`startup_holdoff`, 5–120 s) without a gap
-  over 2 s and without a "not ready" broadcast. Then the latch applies. If the rectifier is
+- The gateway always polls once the start-up hold-off is over. There is no release.
+- **Start-up hold-off:** after every boot the TWAI controller is **listen-only** (no frames, ACK
+  bits or error frames) until the rectifier has been heard for 20 s (`startup_holdoff`,
+  5–120 s) without a gap over 2 s and without a "not ready" broadcast. If the rectifier is
   silent for 10 s, the gateway stops transmitting and holds off again. My rectifier powers up at
   46 V for a few seconds; polling during that time held it there.
+- **Over-voltage trip:** an output reading above 48.8 V switches the controller to listen-only
+  at once and latches the trip, across reboots. No polls, reads, settings or keepalive; within
+  about 60 s the rectifier returns to its offline values. `clear-trip` clears it and polling
+  resumes (after the hold-off, if it applies).
 - While polling the gateway sends: `0x108040FE` (telemetry request) every second; once per boot,
   `0x108150FE` (info) and `0x1081D2FE` (E-label); settings only on request; the 0x82 probe
   only on request.
 
-### Standby (experimental)
+### Power off / on
 
-`POST /api/v1/control/standby` with `{"confirm":true}` sends `0x108180FE 01 32 00 01 00 00 00 00`
-once and waits for the ACK, with the same gates and outcomes as a setting (one command at a
-time, no retries, timeout = unknown outcome). It needs `allow_standby: true` in the build (403
-`standby_disabled` otherwise). The register comes from patagonaa (`01 32`: 00 = on, 01 =
-standby, not marked persistent) and Huawei's guide (0x132, "normal single power on/off
-operation"). The gateway never sends "on": it runs from the rectifier output and switches off
-with it, and a mains power cycle of the rectifier brings both back. On my unit the output
-switches off within about 9 s and comes back by itself about 66 s after the gateway's last
-CAN frame, at the stored voltage (see [COMMISSIONING.md](COMMISSIONING.md)).
+`POST /api/v1/control/power-off` sends `0x108180FE 01 31 00 01 00 00 00 00`, and
+`POST /api/v1/control/power-on` sends `01 31 00 00 00 00 00 00`. Both take `{"confirm":true}`,
+send once and wait for the ACK, with the same gates and outcomes as a setting (one command at a
+time, no retries, timeout = unknown outcome). They need `allow_power_control: true` in the
+build (403 `power_control_disabled` otherwise). The register is 0x131 ("Emergency shutdown
+control", 0x00 default, 0x01 shutdown) in Huawei's guide.
 
-```json
-{"command": "standby", "result": "ok",
- "message": "standby acknowledged: the output switches off, and this gateway with it"}
-```
-
-`control.standby` in `/api/v1/status` is `enabled` or `disabled`.
-
-### Emergency shutdown (test only)
-
-`POST /api/v1/control/emergency-off` sends `0x108180FE 01 31 00 01 00 00 00 00`, and
-`POST /api/v1/control/emergency-clear` sends `01 31 00 00 00 00 00 00`. Both take
-`{"confirm":true}` and need `allow_emergency_test: true` in the build (403
-`emergency_test_disabled` otherwise). Same gates and outcomes as standby. The only source for
-the register is Huawei's guide (0x131, "Emergency shutdown control", 0x00 default, 0x01
-shutdown).
-
-- `emergency-clear` ends the start-up hold-off first if it is active (the rectifier may report
-  "not ready" while its output is off, so the hold-off would never end), then waits up to 6 s
-  for live telemetry. Nothing is sent before that.
+- On my unit power-off switches the output off (red LED) and it stays off, with or without CAN
+  traffic. The gateway runs from that output and switches off with it. Switching the mains off
+  for about 30 s and on again brings both back.
+- power-on switches the output back on at the stored offline voltage. It only helps when the
+  gateway has another power source. It ends the start-up hold-off first if it is active (the
+  rectifier may report "not ready" while its output is off, so the hold-off would never end),
+  then waits up to 6 s for live telemetry. Nothing is sent before that.
 - The response carries `ack_byte0` (`01` = accepted) when the rectifier answered.
 
 ```json
-{"command": "emergency_clear", "result": "ok", "ack_byte0": "01", "message": "01 31 = 00 acknowledged"}
+{"command": "power_off", "result": "ok", "ack_byte0": "01",
+ "message": "power off acknowledged: the output switches off"}
 ```
 
-`control.emergency_test` in `/api/v1/status` is `enabled` or `disabled`.
+The UI shows **Power off** in the header, and **Power on** while `output_shut_down` is true.
 
 ### Other errors
 
-`{"error":"code","message":"..."}`. 403: `host_not_allowed` (POST), `standby_disabled`,
-`emergency_test_disabled`. 404: unknown
-path. 405: wrong method. 413: body over 256 bytes. 409 on rearm: `overvoltage_trip_latched`; on
-clear-trip: `not_released`.
+`{"error":"code","message":"..."}`. 403: `host_not_allowed` (POST), `power_control_disabled`.
+404: unknown path. 405: wrong method. 413: body over 256 bytes. 409 on clear-trip:
+`not_tripped`.
 
 ## ESPHome entities
 
@@ -303,7 +285,7 @@ and the web server's `/events` stream. No controllable entity exists, so nothing
 ## Behaviour on client loss
 
 Clients don't hold a lease. If Wi-Fi or a client goes away, the gateway keeps polling and keeps
-the last settings (`"policy": "hold"`). Release is always an explicit action.
+the last settings (`"policy": "hold"`).
 
 Every settings write also writes the rectifier's non-volatile memory. That suits occasional
 changes, not continuous current regulation from a client.

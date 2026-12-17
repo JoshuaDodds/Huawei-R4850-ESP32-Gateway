@@ -269,15 +269,15 @@ inline Frame make_info_request() { return make_request(ID_INFO_REQ); }
 inline Frame make_elabel_request() { return make_request(ID_ELABEL_REQ); }
 inline Frame make_get_request(uint8_t reg) { return make_request(ID_GET, 0x01, reg); }
 
-// ---- standby (register set 01 32), EXPERIMENTAL ----
-// patagonaa: `01 32 00 xx 00 00 00 00`, xx 00 = on, 01 = standby; not marked persistent. Huawei's
-// guide (0x132): "used for normal single power on/off operation". Only standby is ever built: it
-// can only switch the output off. The gateway runs from that output, so it switches itself off
-// too; a mains power cycle brings both back.
-constexpr uint8_t REG_STANDBY = 0x32;
-inline Frame make_standby_request() {
-  Frame f = make_request(ID_SET, 0x01, REG_STANDBY);
-  f.data[3] = 0x01;
+// ---- power off / on (register set 01 31, "emergency shutdown control") ----
+// Huawei's guide (0x131): 0x00 = default, 0x01 = shutdown. Layout `01 31 00 xx 00 00 00 00`.
+// Measured on my unit: 01 switches the output off (red LED) and it stays off without CAN; 00
+// switches it back on at the stored voltage; a mains power cycle (about 30 s off) also clears
+// it. Neither value changes a voltage or current setting.
+constexpr uint8_t REG_POWER = 0x31;
+inline Frame make_power_request(bool off) {
+  Frame f = make_request(ID_SET, 0x01, REG_POWER);
+  f.data[3] = off ? 0x01 : 0x00;
   return f;
 }
 // Success for a control command: status 0x01 and the request echoed (bytes 1..7).
@@ -289,19 +289,9 @@ inline bool control_ack_ok(const Frame &ack, const Frame &req) {
       return false;
   return true;
 }
-inline bool standby_ack_ok(const Frame &ack) { return control_ack_ok(ack, make_standby_request()); }
-
-// ---- emergency shutdown (register set 01 31), TEST ONLY ----
-// Huawei's guide (0x131): "Emergency shutdown control", 0x00 = default, 0x01 = shutdown. Not
-// documented for the R4850G2 anywhere I found. Same layout as 01 32: `01 31 00 xx 00 00 00 00`.
-// Built only to test how my unit behaves; both values switch the output off or leave it as is,
-// neither changes a voltage or current setting.
-constexpr uint8_t REG_EMERGENCY = 0x31;
-inline Frame make_emergency_request(bool shutdown) {
-  Frame f = make_request(ID_SET, 0x01, REG_EMERGENCY);
-  f.data[3] = shutdown ? 0x01 : 0x00;
-  return f;
-}
+// Alarm word (bytes 4..7 of the 01 83 frame, Huawei guide Appendix A) bit 9: module shut down.
+// Set on my unit while the output is switched off (and while mains power is failing).
+constexpr uint32_t ALARM_MODULE_SHUT_DOWN = 1u << 9;
 
 // ---- settings (register set 01 0x) ----
 enum class Setting : uint8_t {

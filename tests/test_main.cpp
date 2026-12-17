@@ -900,113 +900,6 @@ static void test_holdoff_disabled_by_default() {
   CHECK(count_id(bus, ID_POLL) == 1);
 }
 
-// ---------------------------------------------------------------- standby (experimental)
-static void test_standby_frame() {
-  const Frame f = make_standby_request();
-  CHECK(f.id == ID_SET && f.extended && f.len == 8);
-  CHECK(data_is(f, {0x01, 0x32, 0x00, 0x01, 0, 0, 0, 0}));
-  CHECK(standby_ack_ok(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x01, 0, 0, 0, 0})));
-  CHECK(!standby_ack_ok(frame(ID_SET_ACK, {0x21, 0x32, 0x00, 0x01, 0, 0, 0, 0})));  // error status
-  CHECK(!standby_ack_ok(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x00, 0, 0, 0, 0})));  // "on" echoed
-  CHECK(!standby_ack_ok(frame(ID_SET_ACK, {0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0})));  // other register
-}
-
-static size_t count_standby(const FakeBus &bus) {
-  size_t n = 0;
-  for (const auto &f : bus.sent)
-    n += f.id == ID_SET && f.data[1] == 0x32;
-  return n;
-}
-
-static void test_standby_command() {
-  FakeBus bus;
-  Controller c({1000, 3000}, bus.fn());
-  online(c, 0);
-  c.loop(0);  // poll
-  uint32_t seq = 0;
-  CHECK(c.submit_standby(10, &seq) == SubmitResult::ACCEPTED && seq != 0);
-  CHECK(c.submit_standby(10) == SubmitResult::BUSY);
-  CHECK(c.submit(Setting::ONLINE_CURRENT, 10.0, 10) == SubmitResult::BUSY);
-  c.loop(40);
-  CHECK(count_standby(bus) == 1);
-  CHECK(data_is(bus.sent.back(), {0x01, 0x32, 0x00, 0x01, 0, 0, 0, 0}));
-  CHECK(c.command().state == CmdState::SENT && c.command().kind == CmdKind::STANDBY);
-  c.on_frame(frame(ID_SET_ACK, {0x01, 0x00, 0, 0, 0, 0, 0xC0, 0x00}), 60);  // a voltage ACK: stray
-  CHECK(c.command().state == CmdState::SENT);
-  CHECK(c.counters().stray_acks == 1);
-  c.on_frame(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x01, 0, 0, 0, 0}), 80);
-  CHECK(c.command().state == CmdState::OK);
-  CHECK(!c.unresolved());
-  // standby never touches the known settings
-  for (Setting st : ALL_SETTINGS)
-    CHECK(!c.known(st).known);
-  for (const auto &f : bus.sent)
-    CHECK(f.id == ID_POLL || (f.id == ID_SET && f.data[1] == 0x32));
-}
-
-static void test_standby_refusals_and_outcomes() {
-  {  // released: refused, nothing sent
-    FakeBus bus;
-    Controller c({1000, 3000}, bus.fn());
-    CHECK(c.submit_standby(0) == SubmitResult::RELEASED);
-    for (uint32_t t = 0; t < 3000; t += 10)
-      c.loop(t);
-    CHECK(bus.sent.empty());
-  }
-  {  // hold-off: refused
-    FakeBus bus;
-    Controller c(holdoff_cfg(), bus.fn());
-    c.set_released(false, 0);
-    CHECK(c.submit_standby(0) == SubmitResult::HOLDOFF);
-    CHECK(bus.sent.empty());
-  }
-  {  // no telemetry: refused
-    FakeBus bus;
-    Controller c({1000, 3000}, bus.fn());
-    c.set_released(false, 0);
-    CHECK(c.submit_standby(0) == SubmitResult::CAN_NOT_READY);
-    CHECK(count_standby(bus) == 0);
-  }
-  {  // rejected by the rectifier
-    FakeBus bus;
-    Controller c({1000, 3000}, bus.fn());
-    online(c, 0);
-    c.loop(0);
-    CHECK(c.submit_standby(10) == SubmitResult::ACCEPTED);
-    c.loop(40);
-    c.on_frame(frame(ID_SET_ACK, {0x21, 0x32, 0x00, 0x01, 0, 0, 0, 0}), 60);
-    CHECK(c.command().state == CmdState::REJECTED);
-  }
-  {  // no ACK: timeout, unknown outcome, never retried
-    FakeBus bus;
-    Controller c({1000, 3000}, bus.fn());
-    online(c, 0);
-    c.loop(0);
-    CHECK(c.submit_standby(10) == SubmitResult::ACCEPTED);
-    for (uint32_t t = 40; t < 20000; t += 10) {
-      if (t % 1000 == 0)
-        feed_telemetry(c, t);
-      c.loop(t);
-    }
-    CHECK(c.command().state == CmdState::TIMEOUT);
-    CHECK(c.unresolved());
-    CHECK(count_standby(bus) == 1);
-    CHECK(c.submit_standby(20000) == SubmitResult::UNRESOLVED);
-  }
-  {  // release while queued: never sent
-    FakeBus bus;
-    Controller c({1000, 3000}, bus.fn());
-    online(c, 0);
-    c.loop(0);
-    CHECK(c.submit_standby(10) == SubmitResult::ACCEPTED);
-    c.set_released(true, 11);
-    for (uint32_t t = 11; t < 3000; t += 10)
-      c.loop(t);
-    CHECK(count_standby(bus) == 0);
-    CHECK(c.command().state == CmdState::NOT_SENT);
-  }
-}
-
 void test_host_allowed() {
   using r4850::host_allowed;
   CHECK(host_allowed(""));
@@ -1023,16 +916,16 @@ void test_host_allowed() {
   CHECK(!host_allowed(":80"));
 }
 
-// ---------------------------------------------------------------- emergency shutdown (test only)
-static size_t count_emergency(const FakeBus &bus) {
+// ---------------------------------------------------------------- power off / on (01 31)
+static size_t count_power(const FakeBus &bus) {
   size_t n = 0;
   for (const auto &f : bus.sent)
     n += f.id == ID_SET && f.data[1] == 0x31;
   return n;
 }
 
-static void test_emergency_frames() {
-  const Frame off = make_emergency_request(true), clr = make_emergency_request(false);
+static void test_power_frames() {
+  const Frame off = make_power_request(true), clr = make_power_request(false);
   CHECK(off.id == ID_SET && off.extended && off.len == 8);
   CHECK(data_is(off, {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}));
   CHECK(data_is(clr, {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}));
@@ -1043,7 +936,7 @@ static void test_emergency_frames() {
   CHECK(!control_ack_ok(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x01, 0, 0, 0, 0}), off));  // standby ACK
 }
 
-static void test_emergency_commands() {
+static void test_power_commands() {
   {  // clear (00) acknowledged, then shutdown (01) acknowledged; nothing else is written
     FakeBus bus;
     ControllerConfig cfg{1000, 3000};
@@ -1052,32 +945,58 @@ static void test_emergency_commands() {
     online(c, 0);
     c.loop(0);
     uint32_t seq = 0;
-    CHECK(c.submit_emergency(false, 10, &seq) == SubmitResult::ACCEPTED && seq != 0);
-    CHECK(c.submit_standby(10) == SubmitResult::BUSY);
+    CHECK(c.submit_power(false, 10, &seq) == SubmitResult::ACCEPTED && seq != 0);
+    CHECK(c.submit_power(true, 10) == SubmitResult::BUSY);
     c.loop(40);
     CHECK(data_is(bus.sent.back(), {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}));
-    CHECK(c.command().kind == CmdKind::EMERGENCY && c.command().raw == 0);
+    CHECK(c.command().kind == CmdKind::POWER && c.command().raw == 0);
     c.on_frame(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x00, 0, 0, 0, 0}), 50);  // other register: stray
     CHECK(c.command().state == CmdState::SENT);
     c.on_frame(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}), 60);
     CHECK(c.command().state == CmdState::OK);
-    CHECK(c.submit_emergency(true, 70) == SubmitResult::ACCEPTED);
+    CHECK(c.submit_power(true, 70) == SubmitResult::ACCEPTED);
     c.loop(100);
     CHECK(data_is(bus.sent.back(), {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}));
     c.on_frame(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}), 120);
     CHECK(c.command().state == CmdState::OK && c.command().raw == 1);
-    CHECK(count_emergency(bus) == 2);
+    CHECK(count_power(bus) == 2);
     for (Setting st : ALL_SETTINGS)
       CHECK(!c.known(st).known);
     for (const auto &f : bus.sent)
       CHECK(f.id == ID_POLL || (f.id == ID_SET && f.data[1] == 0x31));
+  }
+  {  // no ACK: timeout, unknown outcome, never retried
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    online(c, 0);
+    c.loop(0);
+    CHECK(c.submit_power(true, 10) == SubmitResult::ACCEPTED);
+    for (uint32_t t = 40; t < 20000; t += 10) {
+      if (t % 1000 == 0)
+        feed_telemetry(c, t);
+      c.loop(t);
+    }
+    CHECK(c.command().state == CmdState::TIMEOUT && c.unresolved());
+    CHECK(count_power(bus) == 1);
+    CHECK(c.submit_power(false, 20000) == SubmitResult::UNRESOLVED);
+  }
+  {  // a trip while queued: never sent
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    online(c, 0);
+    c.loop(0);
+    CHECK(c.submit_power(true, 10) == SubmitResult::ACCEPTED);
+    c.set_released(true, 11);
+    for (uint32_t t = 11; t < 3000; t += 10)
+      c.loop(t);
+    CHECK(count_power(bus) == 0 && c.command().state == CmdState::NOT_SENT);
   }
   {  // unsupported: refused by the rectifier
     FakeBus bus;
     Controller c({1000, 3000}, bus.fn());
     online(c, 0);
     c.loop(0);
-    CHECK(c.submit_emergency(false, 10) == SubmitResult::ACCEPTED);
+    CHECK(c.submit_power(false, 10) == SubmitResult::ACCEPTED);
     c.loop(40);
     c.on_frame(frame(ID_SET_ACK, {0x23, 0x31, 0x00, 0x00, 0, 0, 0, 0}), 60);
     CHECK(c.command().state == CmdState::REJECTED && c.command().ack_status == 0x23);
@@ -1085,14 +1004,14 @@ static void test_emergency_commands() {
   {  // released / no telemetry / hold-off: refused, nothing sent
     FakeBus bus;
     Controller c({1000, 3000}, bus.fn());
-    CHECK(c.submit_emergency(true, 0) == SubmitResult::RELEASED);
+    CHECK(c.submit_power(true, 0) == SubmitResult::RELEASED);
     c.set_released(false, 0);
-    CHECK(c.submit_emergency(true, 0) == SubmitResult::CAN_NOT_READY);
+    CHECK(c.submit_power(true, 0) == SubmitResult::CAN_NOT_READY);
     FakeBus bus2;
     Controller h(holdoff_cfg(), bus2.fn());
     h.set_released(false, 0);
-    CHECK(h.submit_emergency(false, 0) == SubmitResult::HOLDOFF);
-    CHECK(count_emergency(bus) == 0 && bus2.sent.empty());
+    CHECK(h.submit_power(false, 0) == SubmitResult::HOLDOFF);
+    CHECK(count_power(bus) == 0 && bus2.sent.empty());
   }
 }
 
@@ -1153,11 +1072,8 @@ int main() {
   test_startup_holdoff();
   test_startup_holdoff_tracked_while_released();
   test_holdoff_disabled_by_default();
-  test_standby_frame();
-  test_standby_command();
-  test_standby_refusals_and_outcomes();
-  test_emergency_frames();
-  test_emergency_commands();
+  test_power_frames();
+  test_power_commands();
   test_end_holdoff();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
