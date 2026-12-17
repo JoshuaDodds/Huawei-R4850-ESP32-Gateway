@@ -12,7 +12,7 @@
 #   ./build.sh logs [HOST]     follow the device log over Wi-Fi (native API)
 #
 # factory.bin is for the first flash over USB (ESPHome Web); ota.bin is for updates over Wi-Fi.
-# The images contain the Wi-Fi, hotspot, OTA, API and web passwords: never share them.
+# The images contain the Wi-Fi, hotspot, OTA and API passwords: never share them.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -87,13 +87,10 @@ ota() {
   [ -f "$OUT/$NAME.ota.bin" ] || build
   (cd "$ROOT/esphome" && "$ESPHOME" upload "$CONFIG" --device "$host" --file "$OUT/$NAME.ota.bin")
   echo "build.sh: waiting for v$VERSION to come back..."
-  local user pass
-  user="$(sed -n 's/^web_username: *"\(.*\)"/\1/p' "$SECRETS")"
-  pass="$(sed -n 's/^web_password: *"\(.*\)"/\1/p' "$SECRETS")"
   for _ in $(seq 1 45); do
     sleep 2
     local st
-    st="$(curl -s -m 3 -u "$user:$pass" "http://$host/api/v1/status" 2>/dev/null || true)"
+    st="$(curl -s -m 3 "http://$host/api/v1/status" 2>/dev/null || true)"
     if [[ "$st" == *"\"version\":\"$VERSION\""* ]]; then
       echo "build.sh: device runs v$VERSION"
       return 0

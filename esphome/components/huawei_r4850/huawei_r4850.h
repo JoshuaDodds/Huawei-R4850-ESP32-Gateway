@@ -1,5 +1,5 @@
 // ESPHome glue for the Huawei R4850G2 gateway: CAN transport (ESP-IDF TWAI node API),
-// ESPHome entities, the persisted release latch / trip / remembered offline settings and the
+// ESPHome entities, the remembered offline settings and the
 // REST API (/api/v1/...).
 // Protocol and service logic live in protocol.h / controller.h (pure, host-tested).
 #pragma once
@@ -44,6 +44,7 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   void set_publish_interval(uint32_t ms) { publish_interval_ms_ = ms; }
   void set_firmware_version(const char *v) { firmware_version_ = v; }
   void set_allow_settings_writes(bool v) { allow_writes_ = v; }
+  void set_allow_power_control(bool v) { allow_power_ = v; }
 
 #ifdef USE_SENSOR
   void set_field_sensor(uint8_t field, sensor::Sensor *s) {
@@ -75,20 +76,8 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override;
   bool isRequestHandlerTrivial() const override { return false; }
 
-  // Release latch (safe from any task). Persisted from the main loop.
-  void request_release();
-  bool request_rearm();          // false: over-voltage trip latched
-  bool request_clear_trip();     // false: not released
 
  protected:
-  struct Persist {
-    uint32_t magic;
-    uint8_t released;
-    uint8_t ov_tripped;   // over-voltage trip latched
-    uint8_t reserved[2];
-    float ov_trip_value;  // measured output voltage at the trip
-  };
-  static constexpr uint32_t PERSIST_MAGIC = 0x48524C32;  // "HRL2"
   // Offline (non-volatile) settings the rectifier acknowledged: the rectifier cannot be asked
   // for them, so the gateway remembers the last acknowledged values.
   struct OfflinePersist {
@@ -103,7 +92,6 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   static constexpr uint32_t OFFLINE_MAGIC = 0x48524F31;  // "HRO1"
 
   void publish_();
-  void persist_latch_();
   void persist_offline_();
   std::string telemetry_json_(uint32_t now);
   std::string status_json_(uint32_t now);
@@ -115,6 +103,8 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
     ::r4850::Command cmd{};
   };
   CmdOutcome run_command_(proto::Setting s, double value);
+  CmdOutcome run_power_(bool off);
+  CmdOutcome wait_command_(CmdOutcome o, uint32_t seq);
   void handle_setting_(AsyncWebServerRequest *request, const std::string &body);
 
   web_server_base::WebServerBase *base_;
@@ -126,12 +116,10 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   bool holdoff_was_active_{true};
   Controller *ctl_{nullptr};
   Mutex lock_;
-  ESPPreferenceObject pref_;
   ESPPreferenceObject offline_pref_;
   bool offline_dirty_{false};
   bool allow_writes_{false};
-  bool latch_dirty_{false};
-  bool latch_restored_{false};   // false: no valid stored latch, defaulted to released
+  bool allow_power_{false};  // POST /api/v1/control/power-off|power-on (01 31)
   uint32_t publish_interval_ms_{1000};
   uint32_t last_publish_{0};
   uint32_t last_bus_check_{0};

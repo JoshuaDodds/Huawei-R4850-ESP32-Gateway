@@ -207,26 +207,11 @@ void HuaweiR4850::setup() {
     return this->transport_.send(f);
   });
 
-  // Release latch: restore it; with nothing valid stored, stay released (no TX until rearmed).
-  pref_ = global_preferences->make_preference<Persist>(fnv1_hash("huawei_r4850_latch_v1"), true);
-  Persist p{};
-  bool released = true, tripped = false;
-  float trip_v = 0.0f;
-  if (pref_.load(&p) && p.magic == PERSIST_MAGIC && p.released <= 1 && p.ov_tripped <= 1) {
-    released = p.released != 0;
-    tripped = p.ov_tripped != 0;
-    trip_v = p.ov_trip_value;
-    latch_restored_ = true;
-  }
+  // The gateway always polls once the start-up hold-off is over.
   {
     LockGuard g(lock_);
-    ctl_->restore_overvoltage_trip(tripped, trip_v);
-    ctl_->set_released(released || tripped, millis());
+    ctl_->set_released(false, millis());
   }
-  ESP_LOGI(TAG, "Release latch %s: %s", latch_restored_ ? "restored" : "not stored (first boot)",
-           (released || tripped) ? "RELEASED (listen-only, no CAN transmissions)" : "polling (read-only)");
-  if (tripped)
-    ESP_LOGE(TAG, "OVER-VOLTAGE TRIP latched (%.2f V measured): polling blocked until cleared", trip_v);
 
   // Offline settings acknowledged earlier (the rectifier has no readback for them).
   offline_pref_ = global_preferences->make_preference<OfflinePersist>(fnv1_hash("huawei_r4850_offline_v1"), true);
@@ -245,8 +230,8 @@ void HuaweiR4850::setup() {
   base_->add_handler(this);
 }
 
-// The TWAI node follows the release latch and the start-up hold-off: listen-only (no TX, no ACK)
-// while released or holding off, normal mode only while polling. A build with can_listen_only stays listen-only always.
+// The TWAI node follows the start-up hold-off and silent mode: listen-only (no TX, no ACK) while
+// holding off or silent (a failed over-voltage shutdown), normal mode only while polling. A build with can_listen_only stays listen-only always.
 void HuaweiR4850::sync_transport_(uint32_t now) {
   bool quiet;
   {
@@ -265,7 +250,7 @@ void HuaweiR4850::sync_transport_(uint32_t now) {
 
 void HuaweiR4850::loop() {
   const uint32_t now = millis();
-  sync_transport_(now);  // apply a release/rearm before anything is sent
+  sync_transport_(now);  // apply the end of the hold-off before anything is sent
   transport_.loop(now);
   {
     LockGuard g(lock_);
@@ -278,10 +263,29 @@ void HuaweiR4850::loop() {
       ctl_->set_bus_off(bus_status_.bus_off);
     }
     ctl_->loop(now);
-    if (ctl_->take_trip_event()) {
-      latch_dirty_ = true;
-      ESP_LOGE(TAG, "OVER-VOLTAGE TRIP: output %.2f V > %.1f V. Released: all CAN transmissions stopped",
-               ctl_->overvoltage_trip_value(), proto::OVERVOLTAGE_TRIP_V);
+    if (ctl_->take_ov_event()) {
+      using ::r4850::OvState;
+      switch (ctl_->ov_state()) {
+        case OvState::CORRECTING:
+          ESP_LOGE(TAG, "OVER-VOLTAGE: output %.2f V > %.1f V. Writing 48.0 V online, then offline",
+                   ctl_->ov_value(), proto::OVERVOLTAGE_TRIP_V);
+          break;
+        case OvState::CORRECTED:
+          ESP_LOGW(TAG, "Over-voltage corrected: 48.0 V acknowledged online and offline, output <= %.1f V",
+                   proto::OV_CORRECT_VERIFY_V);
+          break;
+        case OvState::SHUTTING_DOWN:
+          ESP_LOGE(TAG, "OVER-VOLTAGE %.2f V not corrected: POWER OFF (01 31 = 01)", ctl_->ov_value());
+          break;
+        case OvState::SHUT_DOWN:
+          ESP_LOGE(TAG, "Over-voltage power off acknowledged");
+          break;
+        case OvState::FAILED:
+          ESP_LOGE(TAG, "Over-voltage power off FAILED (no ACK, or the output did not fall): silent until reboot");
+          break;
+        default:
+          break;
+      }
     }
     if (ctl_->take_offline_event())
       offline_dirty_ = true;
@@ -294,34 +298,12 @@ void HuaweiR4850::loop() {
         ESP_LOGI(TAG, "Start-up hold-off over: rectifier heard for %" PRIu32 " ms", cfg_.startup_holdoff_ms);
     }
   }
-  sync_transport_(now);  // a trip switches the node to listen-only right away
-  if (latch_dirty_)
-    persist_latch_();
+  sync_transport_(now);  // a failed shutdown switches the node to listen-only right away
   if (offline_dirty_)
     persist_offline_();
   if (now - last_publish_ >= publish_interval_ms_) {
     last_publish_ = now;
     publish_();
-  }
-}
-
-void HuaweiR4850::persist_latch_() {
-  Persist p{};
-  {
-    LockGuard g(lock_);
-    p.magic = PERSIST_MAGIC;
-    p.released = ctl_->released() ? 1 : 0;
-    p.ov_tripped = ctl_->overvoltage_tripped() ? 1 : 0;
-    p.ov_trip_value = float(ctl_->overvoltage_trip_value());
-    latch_dirty_ = false;
-  }
-  const bool released = p.released != 0;
-  // Saved only on a change (release/rearm), so flash wear is negligible; sync now so the latch
-  // survives a reboot right after the request.
-  if (pref_.save(&p) && global_preferences->sync()) {
-    ESP_LOGI(TAG, "Release latch stored: %s", released ? "released" : "polling");
-  } else {
-    ESP_LOGE(TAG, "Failed to store the release latch");
   }
 }
 
@@ -343,28 +325,6 @@ void HuaweiR4850::persist_offline_() {
     ESP_LOGI(TAG, "Acknowledged offline settings remembered");
   else
     ESP_LOGE(TAG, "Failed to store the offline settings");
-}
-
-void HuaweiR4850::request_release() {
-  LockGuard g(lock_);
-  ctl_->set_released(true, millis());
-  latch_dirty_ = true;
-}
-
-bool HuaweiR4850::request_rearm() {
-  LockGuard g(lock_);
-  if (!ctl_->set_released(false, millis()))
-    return false;
-  latch_dirty_ = true;
-  return true;
-}
-
-bool HuaweiR4850::request_clear_trip() {
-  LockGuard g(lock_);
-  if (!ctl_->clear_overvoltage_trip())
-    return false;
-  latch_dirty_ = true;
-  return true;
 }
 
 void HuaweiR4850::publish_() {
@@ -406,7 +366,7 @@ void HuaweiR4850::publish_() {
       can_state_sensor_->publish_state(st);
   }
   if (control_state_sensor_ != nullptr) {
-    const char *cs = released ? "released" : "polling";
+    const char *cs = released ? "silent" : "polling";
     if (control_state_sensor_->state != cs)
       control_state_sensor_->publish_state(cs);
   }
@@ -431,13 +391,12 @@ void HuaweiR4850::dump_config() {
                 "  Stale after: %" PRIu32 " ms\n"
                 "  Start-up hold-off: rectifier heard for %" PRIu32 " ms before any TX\n"
                 "  Settings writes: %s\n"
-                "  Voltage hard max: %.1f V, over-voltage trip: %.1f V\n"
-                "  Release latch: %s%s",
+                "  Power off / on (01 31): %s\n"
+                "  Voltage hard max: %.1f V; above %.1f V: 48.0 V written (once per boot), else power off",
                 firmware_version_, cfg_.poll_interval_ms, cfg_.stale_ms, cfg_.startup_holdoff_ms, allow_writes_ ? "enabled" : "disabled",
+                allow_power_ ? "enabled" : "disabled",
                 proto::HARD_MAX_VOLTAGE_V,
-                proto::OVERVOLTAGE_TRIP_V,
-                (ctl_ != nullptr && ctl_->released()) ? "released" : "polling",
-                latch_restored_ ? "" : " (default, nothing stored)");
+                proto::OVERVOLTAGE_TRIP_V);
 }
 
 // ---------------------------------------------------------------- JSON documents
@@ -524,18 +483,33 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
   const auto &c = ctl_->counters();
   const bool released = ctl_->released();
   j.key("control").obj();
-  j.key("state").str(released ? "released" : "polling");
-  j.key("release_latched").boolean(released);
-  j.key("latch_source").str(latch_restored_ ? "stored" : "default");
-  j.key("overvoltage_trip").boolean(ctl_->overvoltage_tripped());
-  j.key("overvoltage_trip_v");
-  if (ctl_->overvoltage_tripped())
-    j.num(ctl_->overvoltage_trip_value(), 2);
+  j.key("state").str(released ? "silent" : "polling");
+  j.key("voltage_hard_max_v").num(proto::HARD_MAX_VOLTAGE_V, 1);
+  j.key("overvoltage").obj();
+  const bool ov_seen = ctl_->ov_state() != ::r4850::OvState::IDLE;
+  j.key("state").str(::r4850::ov_state_str(ctl_->ov_state()));
+  j.key("detected_v");
+  if (ov_seen)
+    j.num(ctl_->ov_value(), 2);
   else
     j.null();
-  j.key("voltage_hard_max_v").num(proto::HARD_MAX_VOLTAGE_V, 1);
-  j.key("overvoltage_trip_threshold_v").num(proto::OVERVOLTAGE_TRIP_V, 1);
+  j.key("age_s");
+  if (ov_seen)
+    j.integer(int64_t(uint32_t(now - ctl_->ov_at()) / 1000));
+  else
+    j.null();
+  j.key("threshold_v").num(proto::OVERVOLTAGE_TRIP_V, 1);
+  j.key("verify_v").num(proto::OV_CORRECT_VERIFY_V, 1);
+  j.key("window_ms").integer(ctl_->config().ov_correct_window_ms);
+  j.end_obj();
   j.key("settings_writes").str(allow_writes_ ? "enabled" : "disabled");
+  j.key("power_control").str(allow_power_ ? "enabled" : "disabled");
+  // Alarm bit 9 (module shut down) from the latest telemetry; null without fresh telemetry.
+  j.key("output_shut_down");
+  if (ctl_->telemetry_valid(now) && ctl_->status_bits_seen())
+    j.boolean((uint32_t(ctl_->status_bits()) & proto::ALARM_MODULE_SHUT_DOWN) != 0);
+  else
+    j.null();
   j.key("policy").str("hold");  // client/Wi-Fi loss: keep polling, no writes (no lease yet)
   j.end_obj();
 
@@ -576,7 +550,8 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
   j.key("unknown_ids").integer(c.unknown_ids);
   j.key("unknown_fields").integer(c.unknown_fields);
   j.key("foreign_tx_ids").integer(c.foreign_tx_ids);
-  j.key("overvoltage_trips").integer(c.overvoltage_trips);
+  j.key("overvoltage_corrections").integer(c.overvoltage_corrections);
+  j.key("overvoltage_shutdowns").integer(c.overvoltage_shutdowns);
   j.end_obj();
   j.key("load_raw");
   if (ctl_->ready_seen())
@@ -638,7 +613,8 @@ void command_obj(Json &j, const ::r4850::Command &c, uint32_t now, bool unresolv
     return;
   }
   j.key("seq").integer(c.seq);
-  j.key("setting").str(proto::setting_key(c.setting));
+  j.key("setting").str(c.kind == ::r4850::CmdKind::POWER ? (c.raw ? "power_off" : "power_on")
+                                                         : proto::setting_key(c.setting));
   j.key("requested").num(c.requested, 3);
   j.key("raw").integer(c.raw);
   j.key("state").str(::r4850::cmd_state_str(c.state));
@@ -657,7 +633,7 @@ std::string HuaweiR4850::settings_json_(uint32_t now) {
   j.obj();
   j.key("schema_version").integer(1);
   j.key("writes_enabled").boolean(allow_writes_);
-  j.key("writable").boolean(allow_writes_ && !released && !ctl_->overvoltage_tripped() &&
+  j.key("writable").boolean(allow_writes_ && !released &&
                             ctl_->telemetry_valid(now) && !ctl_->unresolved());
   j.key("current_raw_per_a").num(proto::CURRENT_RAW_PER_A, 1);
   j.key("nominal_current_a");
@@ -667,7 +643,7 @@ std::string HuaweiR4850::settings_json_(uint32_t now) {
     j.null();
   j.key("limits").obj();
   j.key("hard_max_voltage_v").num(proto::HARD_MAX_VOLTAGE_V, 2);
-  j.key("overvoltage_trip_v").num(proto::OVERVOLTAGE_TRIP_V, 2);
+  j.key("overvoltage_threshold_v").num(proto::OVERVOLTAGE_TRIP_V, 2);
   j.key("online_voltage_min_v").num(proto::ONLINE_VOLTAGE_MIN_V, 2);
   j.key("offline_voltage_min_v").num(proto::OFFLINE_VOLTAGE_MIN_V, 2);
   j.key("current_max_a").num(double(proto::CURRENT_RAW_MAX) / proto::CURRENT_RAW_PER_A, 2);
@@ -814,6 +790,46 @@ HuaweiR4850::CmdOutcome HuaweiR4850::run_command_(Setting s, double value) {
   if (o.submit != SubmitResult::ACCEPTED)
     return o;
   ESP_LOGW(TAG, "Setting %s = %.3f requested (cmd %" PRIu32 ")", proto::setting_key(s), value, seq);
+  o = wait_command_(o, seq);
+  if (o.cmd.state == CmdState::OK)
+    ESP_LOGW(TAG, "Setting %s acknowledged (raw %u)", proto::setting_key(s), unsigned(o.cmd.raw));
+  else
+    ESP_LOGE(TAG, "Setting %s: %s", proto::setting_key(s), ::r4850::cmd_state_str(o.cmd.state));
+  return o;
+}
+
+// Power off (01 31 = 01) or on (01 31 = 00). For "on" the start-up hold-off is ended first: while
+// the output is off the rectifier may report "not ready", and the hold-off would never end. Then
+// it waits up to 6 s for polling to give live telemetry (nothing is sent before that).
+HuaweiR4850::CmdOutcome HuaweiR4850::run_power_(bool off) {
+  CmdOutcome o;
+  uint32_t seq = 0;
+  const uint32_t start = millis();
+  for (;;) {
+    {
+      LockGuard g(lock_);
+      if (!off && !ctl_->released() && ctl_->end_holdoff(millis()))
+        ESP_LOGW(TAG, "Start-up hold-off ended by power on: polling now");
+      o.submit = ctl_->submit_power(off, millis(), &seq);
+    }
+    const bool waitable = o.submit == SubmitResult::RATE_LIMITED ||
+                          (!off && o.submit == SubmitResult::CAN_NOT_READY);
+    if (!waitable || millis() - start > 6000)
+      break;
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+  if (o.submit != SubmitResult::ACCEPTED)
+    return o;
+  ESP_LOGW(TAG, "POWER %s requested (01 31 = %02X, cmd %" PRIu32 ")", off ? "OFF" : "ON", off ? 1u : 0u, seq);
+  o = wait_command_(o, seq);
+  if (o.cmd.seq == seq)
+    ESP_LOGW(TAG, "Power %s: %s (ACK byte0 %02X)", off ? "off" : "on", ::r4850::cmd_state_str(o.cmd.state),
+             o.cmd.ack_status);
+  return o;
+}
+
+// Blocks this httpd task (never the main loop) until the command finished or the ACK deadline.
+HuaweiR4850::CmdOutcome HuaweiR4850::wait_command_(CmdOutcome o, uint32_t seq) {
   const uint32_t deadline = millis() + cfg_.ack_timeout_ms + 1000;
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -824,10 +840,6 @@ HuaweiR4850::CmdOutcome HuaweiR4850::run_command_(Setting s, double value) {
     if (o.cmd.seq != seq || ::r4850::cmd_finished(o.cmd.state) || int32_t(millis() - deadline) > 0)
       break;
   }
-  if (o.cmd.state == CmdState::OK)
-    ESP_LOGW(TAG, "Setting %s acknowledged (raw %u)", proto::setting_key(s), unsigned(o.cmd.raw));
-  else
-    ESP_LOGE(TAG, "Setting %s: %s", proto::setting_key(s), ::r4850::cmd_state_str(o.cmd.state));
   return o;
 }
 
@@ -901,7 +913,7 @@ void HuaweiR4850::handle_setting_(AsyncWebServerRequest *request, const std::str
                 ? "the last command's outcome is unknown: check, then POST /api/v1/settings/clear-unresolved"
             : o.submit == SubmitResult::HOLDOFF
                 ? "start-up hold-off: the gateway is not talking to the rectifier yet"
-                : "not possible now (released, tripped, busy or no telemetry)";
+                : "not possible now (silent, busy or no telemetry)";
       break;
     }
     j.key("result").str(::r4850::cmd_state_str(o.cmd.state));
@@ -948,6 +960,12 @@ void HuaweiR4850::handleRequest(AsyncWebServerRequest *request) {
   body.swap(body_);  // consume (empty for GET and form posts)
   const bool too_large = body_too_large_;
   body_too_large_ = false;
+  if (post) {
+    const auto host = request->get_header("Host");
+    if (host.has_value() && !::r4850::host_allowed(host.value()))
+      return send_error(request, 403, "host_not_allowed",
+                        "POST needs the gateway's IP address or .local name in the Host header");
+  }
 
   if (url == "/api/v1/telemetry") {
     if (!get)
@@ -959,45 +977,42 @@ void HuaweiR4850::handleRequest(AsyncWebServerRequest *request) {
       return send_error(request, 405, "method_not_allowed", "use GET");
     return send_json(request, 200, status_json_(now));
   }
-  if (url == "/api/v1/control/release") {
+  if (url == "/api/v1/control/power-off" || url == "/api/v1/control/power-on") {
+    // 01 31 (emergency shutdown control): power-off sends 01, power-on sends 00 (the default).
+    const bool off = url == "/api/v1/control/power-off";
     if (!post)
       return send_error(request, 405, "method_not_allowed", "use POST");
-    // Always available, needs no body: stops every CAN transmission and latches.
-    request_release();
-    ESP_LOGW(TAG, "Released via API: all CAN transmissions stopped");
-    Json j;
-    j.obj().key("accepted").boolean(true).key("control").str("released").end_obj();
-    return send_json(request, 200, j.take());
-  }
-  if (url == "/api/v1/control/rearm") {
-    if (!post)
-      return send_error(request, 405, "method_not_allowed", "use POST");
-    if (too_large)
-      return send_error(request, 413, "body_too_large", "body over 256 bytes");
-    if (!is_confirm_body(body))
-      return send_error(request, 400, "confirm_required",
-                        "send {\"confirm\":true}: polling makes the rectifier enter online mode");
-    if (!request_rearm())
-      return send_error(request, 409, "overvoltage_trip_latched",
-                        "an over-voltage trip is latched: find the cause, then POST /api/v1/control/clear-trip");
-    ESP_LOGW(TAG, "Rearmed via API: read-only polling started (no setpoints sent)");
-    Json j;
-    j.obj().key("accepted").boolean(true).key("control").str("polling").end_obj();
-    return send_json(request, 200, j.take());
-  }
-  if (url == "/api/v1/control/clear-trip") {
-    if (!post)
-      return send_error(request, 405, "method_not_allowed", "use POST");
+    if (!allow_power_)
+      return send_error(request, 403, "power_control_disabled",
+                        "power off / on is disabled in this build (allow_power_control)");
     if (too_large)
       return send_error(request, 413, "body_too_large", "body over 256 bytes");
     if (!is_confirm_body(body))
       return send_error(request, 400, "confirm_required", "send {\"confirm\":true}");
-    if (!request_clear_trip())
-      return send_error(request, 409, "not_released", "the trip can only be cleared while released");
-    ESP_LOGW(TAG, "Over-voltage trip cleared via API (still released)");
+    const CmdOutcome o = run_power_(off);
     Json j;
-    j.obj().key("accepted").boolean(true).key("control").str("released").end_obj();
-    return send_json(request, 200, j.take());
+    j.obj().key("command").str(off ? "power_off" : "power_on");
+    int code;
+    const char *msg;
+    if (o.submit != SubmitResult::ACCEPTED) {
+      j.key("result").str(::r4850::submit_result_str(o.submit));
+      code = (o.submit == SubmitResult::CAN_NOT_READY || o.submit == SubmitResult::HOLDOFF) ? 503 : 409;
+      msg = "not possible now: nothing sent";
+    } else {
+      j.key("result").str(::r4850::cmd_state_str(o.cmd.state));
+      if (o.cmd.state == CmdState::OK || o.cmd.state == CmdState::REJECTED || o.cmd.state == CmdState::MISMATCH) {
+        char b[4];
+        std::snprintf(b, sizeof(b), "%02X", o.cmd.ack_status);
+        j.key("ack_byte0").str(b);
+      }
+      code = outcome_code(o.cmd.state, &msg);
+      if (code == 200)
+        msg = off ? "power off acknowledged: the output switches off" : "power on acknowledged";
+      else if (code == 422)
+        msg = "the rectifier refused it: nothing changed";
+    }
+    j.key("message").str(msg).end_obj();
+    return send_json(request, code, j.take());
   }
   if (url == "/api/v1/settings") {
     if (get)
@@ -1038,7 +1053,7 @@ void HuaweiR4850::handleRequest(AsyncWebServerRequest *request) {
     {
       LockGuard g(lock_);
       if (ctl_->released())
-        return send_error(request, 409, "released", "start polling first");
+        return send_error(request, 409, "silent", "the gateway is silent (failed over-voltage shutdown)");
       ctl_->request_probe();
     }
     ESP_LOGW(TAG, "Register-get probe of 01 00/01/03/04 requested");

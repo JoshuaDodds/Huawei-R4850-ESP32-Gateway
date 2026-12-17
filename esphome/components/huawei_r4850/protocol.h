@@ -45,9 +45,13 @@ constexpr uint32_t EXT_ID_MASK = 0x1FFFFFFF;
 // above HARD_MAX_VOLTAGE_V can be encoded.
 constexpr double HARD_MAX_VOLTAGE_V = 48.0;
 constexpr uint16_t HARD_MAX_VOLTAGE_RAW = 49152;  // 48.0 * 1024
-// Measured output above this while polling trips the gateway into release (latched).
+// Measured output above this starts the over-voltage protection (correct to 48.0 V, else power off).
 constexpr double OVERVOLTAGE_TRIP_V = 48.8;
 static_assert(HARD_MAX_VOLTAGE_V < OVERVOLTAGE_TRIP_V && OVERVOLTAGE_TRIP_V < 49.0, "voltage limits");
+// Over-voltage correction: after writing 48.0 V (online, then offline) the measured output must
+// come down to this within the verify window, or the gateway powers the rectifier off.
+constexpr double OV_CORRECT_VERIFY_V = 48.5;
+static_assert(HARD_MAX_VOLTAGE_V < OV_CORRECT_VERIFY_V && OV_CORRECT_VERIFY_V < OVERVOLTAGE_TRIP_V, "verify limit");
 static_assert(HARD_MAX_VOLTAGE_RAW == uint16_t(HARD_MAX_VOLTAGE_V * 1024), "raw limit");
 // Ranges the rectifier itself accepts (beyondlogic / patagonaa). Offline minimum is 48.0 V, so with
 // the hard cap the offline voltage can only be 48.0 V.
@@ -268,6 +272,30 @@ inline Frame make_poll() { return make_request(ID_POLL); }
 inline Frame make_info_request() { return make_request(ID_INFO_REQ); }
 inline Frame make_elabel_request() { return make_request(ID_ELABEL_REQ); }
 inline Frame make_get_request(uint8_t reg) { return make_request(ID_GET, 0x01, reg); }
+
+// ---- power off / on (register set 01 31, "emergency shutdown control") ----
+// Huawei's guide (0x131): 0x00 = default, 0x01 = shutdown. Layout `01 31 00 xx 00 00 00 00`.
+// Measured on my unit: 01 switches the output off (red LED) and it stays off without CAN; 00
+// switches it back on at the stored voltage; a mains power cycle (about 30 s off) also clears
+// it. Neither value changes a voltage or current setting.
+constexpr uint8_t REG_POWER = 0x31;
+inline Frame make_power_request(bool off) {
+  Frame f = make_request(ID_SET, 0x01, REG_POWER);
+  f.data[3] = off ? 0x01 : 0x00;
+  return f;
+}
+// Success for a control command: status 0x01 and the request echoed (bytes 1..7).
+inline bool control_ack_ok(const Frame &ack, const Frame &req) {
+  if (classify(ack) != FrameKind::SET_ACK || ack.data[0] != 0x01)
+    return false;
+  for (int i = 1; i < 8; i++)
+    if (ack.data[i] != req.data[i])
+      return false;
+  return true;
+}
+// Alarm word (bytes 4..7 of the 01 83 frame, Huawei guide Appendix A) bit 9: module shut down.
+// Set on my unit while the output is switched off (and while mains power is failing).
+constexpr uint32_t ALARM_MODULE_SHUT_DOWN = 1u << 9;
 
 // ---- settings (register set 01 0x) ----
 enum class Setting : uint8_t {

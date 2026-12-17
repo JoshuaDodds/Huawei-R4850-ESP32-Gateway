@@ -6,7 +6,7 @@ my LAN. I use it to provision the rectifier's settings once, and other apps read
 it. My iCharger monitor ([junsi-icharger-ctl](https://github.com/JoshuaDodds/junsi-icharger-ctl))
 reads measured PSU current instead of estimating it.
 
-**Status:** v0.3.1 runs on my rectifier. Working today:
+**Status:** v0.8.0 runs on my rectifier. Working today:
 
 - Telemetry once per second: input voltage, current, power, frequency and temperature; output
   voltage, current (fast and filtered), power, current limit in effect, Ah and Wh; efficiency,
@@ -15,13 +15,16 @@ reads measured PSU current instead of estimating it.
 - Settings: the output current limit, and the voltage (fixed at 48.0 V). Each change writes the
   offline (stored) value and then the same online value, so the two never differ. Register 0x76
   reads back the limit in effect.
-- Release latch (stop all CAN traffic), start-up hold-off, over-voltage trip, CAN diagnostics.
+- Power off from the UI header or the API (01 31). The output stays off until I switch the
+  mains off for about 30 s and on again.
+- Start-up hold-off, over-voltage protection (correct to 48.0 V, else power off), CAN diagnostics.
 - Mobile-first web UI in the same style as my iCharger monitor, OTA updates, ESPHome sensors.
 
 > **48 V hard cap.** My rectifier powers equipment with a 50 V absolute maximum input. The
 > firmware cannot encode any voltage above 48.0 V, online or offline. This is a compile-time
-> constant, tested on the host. If the output ever reads above 48.8 V, the gateway stops all CAN
-> traffic and latches a trip. See [AGENTS.md](AGENTS.md) and
+> constant, tested on the host. If the output reads above 48.8 V (a rectifier with factory
+> settings, for example), the gateway writes 48.0 V online and offline and checks that the output
+> is down within 3 s; otherwise it powers the rectifier off. See [AGENTS.md](AGENTS.md) and
 > [commissioning](docs/COMMISSIONING.md).
 
 ```mermaid

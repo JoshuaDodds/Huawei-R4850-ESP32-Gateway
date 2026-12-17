@@ -7,17 +7,18 @@
 #   SN65HVD230 CANH/CANL <-> rectifier CAN-H/CAN-L (twisted pair)
 #
 # Safety baseline of this firmware:
-#   - Boots RELEASED on first boot: no CAN transmissions until "Start polling" (rearm) in the UI
-#     or POST /api/v1/control/rearm. The release latch is persisted across reboots.
-#   - Every boot: listen-only until the rectifier has been heard for 20 s (start-up hold-off).
-#   - While polling: telemetry request every second, info + E-label once. Settings only on a
-#     confirmed request (offline + online pair); voltage is capped at 48.0 V in the encoder.
-#   - Output above 48.8 V: release at once and latch a trip. No raw CAN endpoint.
+#   - Every boot: listen-only until the rectifier has been heard for 20 s (start-up hold-off),
+#     then it polls: telemetry request every second, info + E-label once.
+#   - Settings only on a confirmed request (offline + online pair); voltage is capped at 48.0 V
+#     in the encoder. Power off / on (01 31) only on a confirmed request.
+#   - Output above 48.8 V while polling: write 48.0 V online + offline once per boot, and the
+#     output must read <= 48.5 V within 3 s. Otherwise (or a second time): power off (01 31 = 01).
+#     No raw CAN endpoint.
 
 substitutions:
   name: huawei-gateway
   # Project version, kept equal to ../VERSION by tools/bump_version.py. Shown in the UI footer.
-  version: "0.3.1"
+  version: "0.8.0"
   can_tx_pin: GPIO4
   can_rx_pin: GPIO5
   # "true" builds a strictly passive image: the CAN controller never leaves listen-only, so it
@@ -77,7 +78,7 @@ api:
   reboot_timeout: 0s
 
 # Web UI (web/gateway-ui.js replaces ESPHome's stock page) and the REST API under /api/v1/
-# (huawei_r4850 component). One login protects both.
+# (huawei_r4850 component). No login: trusted LAN only.
 web_server:
   port: 80
   version: 3
@@ -85,14 +86,10 @@ web_server:
   js_url: ""
   css_url: ""
   js_include: ../web/gateway-ui.js
-  auth:
-    type: basic
-    username: !secret web_username
-    password: !secret web_password
 
 # CAN: on-chip TWAI, 125 kbit/s classic frames with 29-bit IDs, ESP-IDF 6 node API (inside the
 # component: ESPHome's esp32_can uses the legacy driver, which ESP-IDF 6.1 lacks on the C5).
-# Released: listen-only (no TX, no ACK). Polling: normal mode.
+# Holding off or silent: listen-only (no TX, no ACK). Polling: normal mode.
 huawei_r4850:
   id: psu
   tx_pin: ${can_tx_pin}
@@ -107,6 +104,9 @@ huawei_r4850:
   # Current-limit / voltage settings over the API (written offline + online together).
   # The 48.0 V voltage cap is compiled into the encoder and applies regardless.
   allow_settings_writes: true
+  # Power off / on (01 31 = 01 / 00). Off stays off without CAN; the gateway runs from the
+  # output and switches off with it, and a mains power cycle (about 30 s off) brings both back.
+  allow_power_control: true
 
 sensor:
   - platform: huawei_r4850
