@@ -1037,6 +1037,153 @@ static void test_end_holdoff() {
   CHECK(c.state(t) == CanState::STARTING);
 }
 
+// ---------------------------------------------------------------- over-voltage correction
+static ControllerConfig correct_cfg() {
+  ControllerConfig cfg{1000, 3000};
+  cfg.ov_correct = true;
+  return cfg;
+}
+static const uint16_t RAW_48V = 0xC000;  // 48.0 V x 1024
+
+// Polling, then a reading above the trip threshold: 48.0 V offline, then online, then verify.
+static void test_ov_correction_ok() {
+  FakeBus bus;
+  Controller c(correct_cfg(), bus.fn());
+  online(c, 0);
+  c.loop(0);  // poll
+  c.on_frame(vout_frame(53.5), 100);
+  CHECK(!c.overvoltage_tripped() && !c.released());
+  CHECK(c.ov_correction() == OvCorrection::RUNNING);
+  CHECK(c.take_correction_event() && !c.take_correction_event());
+  CHECK(c.counters().overvoltage_corrections == 1 && c.counters().overvoltage_trips == 0);
+  CHECK(c.submit(Setting::OFFLINE_CURRENT, 10.0, 100) == SubmitResult::BUSY);  // user writes wait
+  c.loop(200);
+  CHECK(data_is(bus.sent.back(), {0x01, 0x01, 0, 0, 0, 0, 0xC0, 0x00}));  // offline 48.0 V
+  c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 250);
+  c.loop(300);  // command gap
+  c.loop(600);
+  CHECK(data_is(bus.sent.back(), {0x01, 0x00, 0, 0, 0, 0, 0xC0, 0x00}));  // online 48.0 V
+  c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 650);
+  c.loop(700);
+  c.on_frame(vout_frame(52.0), 1000);  // still falling: no trip
+  CHECK(c.ov_correction() == OvCorrection::RUNNING && !c.overvoltage_tripped());
+  c.on_frame(vout_frame(48.6), 2000);  // above the verify limit
+  CHECK(c.ov_correction() == OvCorrection::RUNNING);
+  c.on_frame(vout_frame(48.12), 3000);
+  CHECK(c.ov_correction() == OvCorrection::DONE && c.take_correction_event());
+  CHECK(!c.overvoltage_tripped() && !c.released());
+  CHECK(c.known(Setting::OFFLINE_VOLTAGE).known && c.known(Setting::OFFLINE_VOLTAGE).raw == RAW_48V);
+  CHECK(c.take_offline_event());
+  // only voltage registers, only 48.0 V
+  for (const auto &f : bus.sent)
+    CHECK(f.id == ID_POLL || f.id == ID_INFO_REQ || f.id == ID_ELABEL_REQ ||
+          (f.id == ID_SET && f.data[1] <= 0x01 && f.data[6] == 0xC0 && f.data[7] == 0x00));
+  CHECK(count_id(bus, ID_SET) == 2);
+  // once per boot: a second over-voltage trips at once
+  c.on_frame(vout_frame(50.0), 10000);
+  CHECK(c.overvoltage_tripped() && c.released());
+  CHECK(count_id(bus, ID_SET) == 2);
+}
+
+static void run_until(Controller &c, uint32_t from, uint32_t to) {
+  for (uint32_t t = from; t < to; t += 10)
+    c.loop(t);
+}
+
+static void test_ov_correction_failures() {
+  {  // offline write refused: trip, online never sent
+    FakeBus bus;
+    Controller c(correct_cfg(), bus.fn());
+    online(c, 0);
+    c.loop(0);
+    c.on_frame(vout_frame(53.5), 100);
+    c.loop(200);
+    c.on_frame(ack_frame(0x21, 0x01, RAW_48V), 250);
+    run_until(c, 260, 2000);
+    CHECK(c.overvoltage_tripped() && c.released());
+    CHECK(c.ov_correction() == OvCorrection::FAILED);
+    CHECK_NEAR(c.overvoltage_trip_value(), 53.5, 1e-3);
+    CHECK(count_id(bus, ID_SET) == 1);
+  }
+  {  // no ACK: timeout, trip, no retry
+    FakeBus bus;
+    Controller c(correct_cfg(), bus.fn());
+    online(c, 0);
+    c.loop(0);
+    c.on_frame(vout_frame(53.5), 100);
+    run_until(c, 200, 5000);
+    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::FAILED);
+    CHECK(count_id(bus, ID_SET) == 1);
+  }
+  {  // both ACKed but the output stays high: trip when the window ends
+    FakeBus bus;
+    Controller c(correct_cfg(), bus.fn());
+    online(c, 0);
+    c.loop(0);
+    c.on_frame(vout_frame(53.5), 100);
+    c.loop(200);
+    c.on_frame(ack_frame(0x01, 0x01, RAW_48V), 250);
+    run_until(c, 260, 700);
+    c.on_frame(ack_frame(0x01, 0x00, RAW_48V), 710);
+    for (uint32_t t = 720; t < 20100; t += 10) {
+      if (t % 1000 == 0)
+        c.on_frame(vout_frame(53.4), t);
+      c.loop(t);
+    }
+    CHECK(!c.overvoltage_tripped());  // window not over yet (20 s from the detection)
+    run_until(c, 20100, 20200);
+    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::FAILED);
+    CHECK(count_id(bus, ID_SET) == 2);
+  }
+  {  // a queued user command is dropped, never sent
+    FakeBus bus;
+    Controller c(correct_cfg(), bus.fn());
+    online(c, 0);
+    c.loop(0);
+    CHECK(c.submit(Setting::OFFLINE_CURRENT, 10.0, 50) == SubmitResult::ACCEPTED);
+    c.on_frame(vout_frame(53.5), 60);
+    CHECK(c.command().state == CmdState::NOT_SENT);
+    c.loop(400);
+    CHECK(data_is(bus.sent.back(), {0x01, 0x01, 0, 0, 0, 0, 0xC0, 0x00}));
+    for (const auto &f : bus.sent)
+      CHECK(!(f.id == ID_SET && f.data[1] == 0x04));
+  }
+  {  // rectifier silent during the correction: trip
+    FakeBus bus;
+    ControllerConfig cfg = correct_cfg();
+    cfg.startup_holdoff_ms = 20000;
+    Controller c(cfg, bus.fn());
+    c.set_released(false, 0);
+    uint32_t t = 0;
+    for (; t < 22000; t += 10) {
+      if (t % 400 == 0)
+        c.on_frame(bcast(true), t);
+      c.loop(t);
+    }
+    CHECK(!c.holdoff_active());
+    feed_telemetry(c, t);
+    c.on_frame(vout_frame(53.5), t);
+    CHECK(c.ov_correction() == OvCorrection::RUNNING);
+    run_until(c, t, t + 15000);  // nothing heard for 15 s
+    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::FAILED);
+  }
+  {  // during the hold-off (another controller polled it): trip, never write
+    FakeBus bus;
+    Controller c(holdoff_cfg(), bus.fn());
+    c.set_released(false, 0);
+    c.on_frame(vout_frame(53.5), 10);
+    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::IDLE);
+    CHECK(bus.sent.empty());
+  }
+  {  // correction off (default): trip at once
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    online(c, 0);
+    c.on_frame(vout_frame(53.5), 10);
+    CHECK(c.overvoltage_tripped() && c.ov_correction() == OvCorrection::IDLE);
+  }
+}
+
 int main() {
   test_hard_voltage_cap();
   test_overvoltage_trip();
@@ -1069,6 +1216,8 @@ int main() {
   test_energy();
   test_flat_json();
   test_host_allowed();
+  test_ov_correction_ok();
+  test_ov_correction_failures();
   test_startup_holdoff();
   test_startup_holdoff_tracked_while_released();
   test_holdoff_disabled_by_default();

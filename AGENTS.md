@@ -12,6 +12,11 @@ this before writing, building or flashing:
 - Settings are written only on an explicit, confirmed request from me (UI or API), and always as
   a pair: offline first, then the same online value. Never at startup, periodically, or as a
   replay. The only voltage that can be written is 48.0 V.
+- One automatic write exists: the over-voltage correction. If the measured output is above
+  48.8 V while polling, the gateway writes 48.0 V offline, then online, once per boot, and must
+  then read 48.5 V or less within 20 s of the detection. A refused, missing or unknown ACK, a
+  voltage that does not come down, or a second over-voltage trips at once. Never retry it, never
+  make it write anything other than 48.0 V through `encode_setting()`.
 - Never write OVP (01 02) or any register other than 01 00, 01 01, 01 03 and 01 04, plus the
   power commands: 01 31 = 01 (power off) and 01 31 = 00 (power on), each only on my confirmed
   request, never automatically. Never send standby (01 32).
@@ -22,7 +27,9 @@ this before writing, building or flashing:
   At power-up my unit runs at 46 V for a few seconds; a controller that talks to it then holds
   it at 46 V. The start-up hold-off keeps the gateway silent until that is over: keep it. A
   rectifier with factory settings runs at 53.5 V.
-- The over-voltage trip (48.8 V) is a last line of defence, not protection.
+- The over-voltage trip and correction (48.8 V) are a last line of defence, not protection. A
+  rectifier with factory settings is at 53.5 V before the gateway can do anything (about 25 s
+  after mains-on): nothing may be connected to a unit that has not been set to 48.0 V.
 - If unsure whether something could raise the voltage: stop and ask me.
 
 ## How the project works

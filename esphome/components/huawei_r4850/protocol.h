@@ -48,6 +48,10 @@ constexpr uint16_t HARD_MAX_VOLTAGE_RAW = 49152;  // 48.0 * 1024
 // Measured output above this while polling trips the gateway into release (latched).
 constexpr double OVERVOLTAGE_TRIP_V = 48.8;
 static_assert(HARD_MAX_VOLTAGE_V < OVERVOLTAGE_TRIP_V && OVERVOLTAGE_TRIP_V < 49.0, "voltage limits");
+// Over-voltage correction: after writing 48.0 V (offline, then online) the measured output must
+// come down to this within the verify window, or the gateway trips.
+constexpr double OV_CORRECT_VERIFY_V = 48.5;
+static_assert(HARD_MAX_VOLTAGE_V < OV_CORRECT_VERIFY_V && OV_CORRECT_VERIFY_V < OVERVOLTAGE_TRIP_V, "verify limit");
 static_assert(HARD_MAX_VOLTAGE_RAW == uint16_t(HARD_MAX_VOLTAGE_V * 1024), "raw limit");
 // Ranges the rectifier itself accepts (beyondlogic / patagonaa). Offline minimum is 48.0 V, so with
 // the hard cap the offline voltage can only be 48.0 V.

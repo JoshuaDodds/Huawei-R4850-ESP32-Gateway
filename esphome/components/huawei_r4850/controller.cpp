@@ -26,6 +26,16 @@ const char *can_state_str(CanState s) {
   return "unknown";
 }
 
+const char *ov_correction_str(OvCorrection s) {
+  switch (s) {
+    case OvCorrection::IDLE: return "idle";
+    case OvCorrection::RUNNING: return "running";
+    case OvCorrection::DONE: return "done";
+    case OvCorrection::FAILED: return "failed";
+  }
+  return "?";
+}
+
 const char *cmd_state_str(CmdState s) {
   switch (s) {
     case CmdState::IDLE: return "idle";
@@ -131,6 +141,8 @@ bool Controller::update_holdoff_(uint32_t now) {
     holdoff_done_ = false;
     heard_ = false;
     stop_talking_(now);
+    if (corr_state_ == OvCorrection::RUNNING)
+      trip_(corr_value_, now);  // the correction cannot finish: stay silent and latch
   }
   if (heard_ && uint32_t(now - heard_last_) > cfg_.holdoff_gap_ms)
     heard_ = false;
@@ -162,6 +174,74 @@ bool Controller::clear_overvoltage_trip() {
   return true;
 }
 
+// Stops every transmission now and latches. With no CAN traffic the rectifier falls back to its
+// stored offline values (~60 s).
+void Controller::trip_(double v, uint32_t now) {
+  set_released(true, now);
+  ov_tripped_ = true;
+  ov_trip_value_ = v;
+  trip_event_ = true;
+  counters_.overvoltage_trips++;
+  if (corr_state_ == OvCorrection::RUNNING) {
+    corr_state_ = OvCorrection::FAILED;
+    corr_event_ = true;
+  }
+}
+
+// ---------------------------------------------------------------- over-voltage correction
+void Controller::start_correction_(double v, uint32_t now) {
+  corr_used_ = true;
+  corr_state_ = OvCorrection::RUNNING;
+  corr_step_ = CorrStep::OFFLINE_PENDING;
+  corr_value_ = v;
+  corr_started_ = now;
+  corr_event_ = true;
+  counters_.overvoltage_corrections++;
+  if (cmd_.state == CmdState::QUEUED) {  // a queued request is dropped (never sent)
+    cmd_.state = CmdState::NOT_SENT;
+    cmd_.done_at = now;
+  }
+}
+
+void Controller::step_correction_(uint32_t now) {
+  if (corr_state_ != OvCorrection::RUNNING)
+    return;
+  if (uint32_t(now - corr_started_) > cfg_.ov_correct_window_ms) {
+    trip_(corr_value_, now);  // not honoured in time
+    return;
+  }
+  if (!cmd_finished(cmd_.state))
+    return;  // a command (ours, or one already on the bus) is still waiting for its ACK
+  const bool sent_step = corr_step_ == CorrStep::OFFLINE_SENT || corr_step_ == CorrStep::ONLINE_SENT;
+  if (sent_step) {
+    if (cmd_.state != CmdState::OK) {
+      trip_(corr_value_, now);  // refused, unknown or not sent: no retries
+      return;
+    }
+    corr_step_ = corr_step_ == CorrStep::OFFLINE_SENT ? CorrStep::ONLINE_PENDING : CorrStep::VERIFY;
+  }
+  if (corr_step_ == CorrStep::VERIFY)
+    return;  // on_frame() finishes it on a reading <= OV_CORRECT_VERIFY_V
+  if (cmd_.seq != 0 && uint32_t(now - cmd_.done_at) < cfg_.command_gap_ms)
+    return;
+  const Setting s = corr_step_ == CorrStep::OFFLINE_PENDING ? Setting::OFFLINE_VOLTAGE : Setting::ONLINE_VOLTAGE;
+  proto::Frame f;
+  uint16_t raw = 0;
+  if (proto::encode_setting(s, proto::HARD_MAX_VOLTAGE_V, &f, &raw) != proto::EncodeError::OK) {
+    trip_(corr_value_, now);
+    return;
+  }
+  cmd_ = Command{};
+  cmd_.seq = next_seq_++;
+  cmd_.setting = s;
+  cmd_.requested = proto::HARD_MAX_VOLTAGE_V;
+  cmd_.raw = raw;
+  cmd_.state = CmdState::QUEUED;
+  cmd_.queued_at = now;
+  cmd_.frame = f;
+  corr_step_ = corr_step_ == CorrStep::OFFLINE_PENDING ? CorrStep::OFFLINE_SENT : CorrStep::ONLINE_SENT;
+}
+
 // ---------------------------------------------------------------- TX scheduling
 bool Controller::send_(const proto::Frame &f, uint32_t now) {
   last_tx_at_ = now;
@@ -177,6 +257,9 @@ void Controller::loop(uint32_t now) {
     return;  // give the owner one pass to switch the node to normal mode
   if (released_ || !holdoff_done_)
     return;  // no transmissions of any kind while released or holding off
+  step_correction_(now);
+  if (released_)
+    return;  // the correction failed and tripped
   if (poll_started_ && uint32_t(now - last_tx_at_) < TX_SPACING_MS)
     return;
 
@@ -242,7 +325,7 @@ SubmitResult Controller::gate_(uint32_t now) const {
     return SubmitResult::HOLDOFF;
   if (bus_off_ || !telemetry_valid(now))
     return SubmitResult::CAN_NOT_READY;
-  if (!cmd_finished(cmd_.state))
+  if (!cmd_finished(cmd_.state) || corr_state_ == OvCorrection::RUNNING)
     return SubmitResult::BUSY;
   if (unresolved())
     return SubmitResult::UNRESOLVED;
@@ -438,14 +521,18 @@ void Controller::on_frame(const proto::Frame &f, uint32_t now) {
       s.at = now;
       if (field == Field::OUTPUT_VOLTAGE) {
         const double v = proto::field_value(field, raw);
-        if (v > proto::OVERVOLTAGE_TRIP_V && !ov_tripped_) {
-          // Stop every transmission now and latch. With no CAN traffic the rectifier falls back
-          // to its stored offline values (~60 s).
-          set_released(true, now);
-          ov_tripped_ = true;
-          ov_trip_value_ = v;
-          trip_event_ = true;
-          counters_.overvoltage_trips++;
+        if (corr_state_ == OvCorrection::RUNNING) {
+          if (corr_step_ == CorrStep::VERIFY && v <= proto::OV_CORRECT_VERIFY_V) {
+            corr_state_ = OvCorrection::DONE;  // 48.0 V written and honoured
+            corr_event_ = true;
+          }
+        } else if (v > proto::OVERVOLTAGE_TRIP_V && !ov_tripped_) {
+          // While polling, correct once per boot (write 48.0 V); otherwise (or a second time)
+          // stop every transmission now and latch.
+          if (cfg_.ov_correct && !corr_used_ && !released_ && holdoff_done_ && !bus_off_)
+            start_correction_(v, now);
+          else
+            trip_(v, now);
         }
       }
       break;

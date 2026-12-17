@@ -35,7 +35,15 @@ struct ControllerConfig {
   uint32_t startup_holdoff_ms{0};
   uint32_t holdoff_gap_ms{2000};     // a longer silence restarts the hold-off timer
   uint32_t holdoff_rearm_ms{10000};  // no rectifier frame this long: hold-off applies again
+  // Over-voltage correction (once per boot): an output above OVERVOLTAGE_TRIP_V while polling
+  // writes 48.0 V offline, then online, and must read <= OV_CORRECT_VERIFY_V within
+  // ov_correct_window_ms of the detection; anything else trips. Off: trip at once.
+  bool ov_correct{false};
+  uint32_t ov_correct_window_ms{20000};
 };
+
+enum class OvCorrection : uint8_t { IDLE, RUNNING, DONE, FAILED };
+const char *ov_correction_str(OvCorrection s);
 
 struct FieldSample {
   bool seen{false};
@@ -65,6 +73,7 @@ struct Counters {
   uint32_t unsolicited_rx{0};
   uint32_t foreign_tx_ids{0};     // frames with our own TX IDs: another controller on the bus
   uint32_t overvoltage_trips{0};
+  uint32_t overvoltage_corrections{0};
 };
 
 // ---- model info (0x50 info + 0xD2 E-label) ----
@@ -176,6 +185,16 @@ class Controller {
     return e;
   }
 
+  OvCorrection ov_correction() const { return corr_state_; }
+  double ov_correction_value() const { return corr_value_; }  // output voltage at the detection
+  uint32_t ov_correction_at() const { return corr_started_; }
+  // True once per change of the correction state (for the owner to log).
+  bool take_correction_event() {
+    const bool e = corr_event_;
+    corr_event_ = false;
+    return e;
+  }
+
   void set_bus_off(bool bus_off) { bus_off_ = bus_off; }
 
   void on_frame(const proto::Frame &f, uint32_t now);
@@ -257,6 +276,16 @@ class Controller {
   bool ov_tripped_{false};
   double ov_trip_value_{0.0};
   bool trip_event_{false};
+  void trip_(double v, uint32_t now);
+  void start_correction_(double v, uint32_t now);
+  void step_correction_(uint32_t now);  // queues the next correction write, or fails
+  enum class CorrStep : uint8_t { OFFLINE_PENDING, OFFLINE_SENT, ONLINE_PENDING, ONLINE_SENT, VERIFY };
+  OvCorrection corr_state_{OvCorrection::IDLE};
+  CorrStep corr_step_{CorrStep::OFFLINE_PENDING};
+  bool corr_used_{false};
+  bool corr_event_{false};
+  double corr_value_{0.0};
+  uint32_t corr_started_{0};
   bool bus_off_{false};
   bool poll_started_{false};
   uint32_t last_poll_at_{0};

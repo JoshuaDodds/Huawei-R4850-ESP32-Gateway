@@ -11,13 +11,14 @@
 #     then it polls: telemetry request every second, info + E-label once.
 #   - Settings only on a confirmed request (offline + online pair); voltage is capped at 48.0 V
 #     in the encoder. Power off / on (01 31) only on a confirmed request.
-#   - Output above 48.8 V: listen-only at once and latch a trip (stored across reboots) until it
-#     is cleared. No raw CAN endpoint.
+#   - Output above 48.8 V while polling: write 48.0 V offline + online once per boot, and the
+#     output must read <= 48.5 V within 20 s. Otherwise (or a second time): listen-only at once
+#     and latch a trip (stored across reboots) until it is cleared. No raw CAN endpoint.
 
 substitutions:
   name: huawei-gateway
   # Project version, kept equal to ../VERSION by tools/bump_version.py. Shown in the UI footer.
-  version: "0.6.0"
+  version: "0.7.0"
   can_tx_pin: GPIO4
   can_rx_pin: GPIO5
   # "true" builds a strictly passive image: the CAN controller never leaves listen-only, so it

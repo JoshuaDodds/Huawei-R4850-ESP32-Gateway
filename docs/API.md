@@ -202,6 +202,7 @@ numbers replaced):
   "wifi": {"connected": true, "ssid": "...", "rssi_dbm": -39, "ip": "192.0.2.10"},
   "control": {"state": "polling", "overvoltage_trip": false, "overvoltage_trip_v": null,
               "voltage_hard_max_v": 48.0, "overvoltage_trip_threshold_v": 48.8,
+              "overvoltage_correction": {"state": "idle", "detected_v": null, "verify_v": 48.5, "age_s": null},
               "settings_writes": "enabled", "power_control": "enabled", "output_shut_down": false,
               "policy": "hold"},
   "can": {"state": "online", "bitrate": 125000, "controller": "normal", "controller_failed": false,
@@ -213,13 +214,15 @@ numbers replaced):
           "counters": {"polls_sent": 27, "poll_failures": 0, "frames_rx": 511, "telemetry_frames": 351,
                        "unsolicited_rx": 76, "acks_rx": 0, "stray_acks": 0, "commands_sent": 0,
                        "reads_sent": 2, "invalid_frames": 0, "unknown_ids": 0, "unknown_fields": 0,
-                       "foreign_tx_ids": 0, "overvoltage_trips": 0},
+                       "foreign_tx_ids": 0, "overvoltage_trips": 0, "overvoltage_corrections": 0},
           "load_raw": 0,
           "ids": [{"id": "0x1001117E", "count": 42, "age_ms": 120, "data": "00 01 00 00 00 00 00 00"}]}
 }
 ```
 
 - `state`: `polling`, or `tripped` while an over-voltage trip is latched.
+- `overvoltage_correction`: `state` is `idle`, `running`, `done` or `failed` (this boot);
+  `detected_v` is the reading that started it, `age_s` the time since.
 - `output_shut_down`: alarm bit 9 (module shut down) from the latest telemetry; `null` without
   live telemetry.
 - `foreign_tx_ids` counts frames carrying this gateway's own TX IDs. Non-zero means another
@@ -236,8 +239,14 @@ numbers replaced):
   5–120 s) without a gap over 2 s and without a "not ready" broadcast. If the rectifier is
   silent for 10 s, the gateway stops transmitting and holds off again. My rectifier powers up at
   46 V for a few seconds; polling during that time held it there.
-- **Over-voltage trip:** an output reading above 48.8 V switches the controller to listen-only
-  at once and latches the trip, across reboots. No polls, reads, settings or keepalive; within
+- **Over-voltage correction:** the first output reading above 48.8 V while polling (once per
+  boot) writes 48.0 V offline, then online, with the usual ACK checks and no retries. Then the
+  output must read 48.5 V or less within 20 s of the detection. User commands are refused
+  (`busy`) meanwhile, and a queued one is dropped. A refused, missing or unknown ACK, an output
+  that stays high, or a second over-voltage in the same boot trips.
+- **Over-voltage trip:** switches the controller to listen-only at once and latches the trip,
+  across reboots. A reading above 48.8 V during the start-up hold-off (another controller
+  polling) trips without a correction. No polls, reads, settings or keepalive; within
   about 60 s the rectifier returns to its offline values. `clear-trip` clears it and polling
   resumes (after the hold-off, if it applies).
 - While polling the gateway sends: `0x108040FE` (telemetry request) every second; once per boot,

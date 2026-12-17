@@ -202,6 +202,7 @@ void hex8(const uint8_t *d, char *out) {  // "01 75 00 00 00 00 D5 C8"
 
 // ---------------------------------------------------------------- component
 void HuaweiR4850::setup() {
+  cfg_.ov_correct = true;  // always: an output above 48.8 V gets 48.0 V written once per boot
   ctl_ = new Controller(cfg_, [this](const proto::Frame &f) {
     // Called from Controller::loop(), i.e. the main loop with lock_ held.
     return this->transport_.send(f);
@@ -279,6 +280,17 @@ void HuaweiR4850::loop() {
       latch_dirty_ = true;
       ESP_LOGE(TAG, "OVER-VOLTAGE TRIP: output %.2f V > %.1f V. Released: all CAN transmissions stopped",
                ctl_->overvoltage_trip_value(), proto::OVERVOLTAGE_TRIP_V);
+    }
+    if (ctl_->take_correction_event()) {
+      const auto cs = ctl_->ov_correction();
+      if (cs == ::r4850::OvCorrection::RUNNING)
+        ESP_LOGE(TAG, "OVER-VOLTAGE: output %.2f V > %.1f V. Writing 48.0 V offline, then online",
+                 ctl_->ov_correction_value(), proto::OVERVOLTAGE_TRIP_V);
+      else if (cs == ::r4850::OvCorrection::DONE)
+        ESP_LOGW(TAG, "Over-voltage corrected: 48.0 V acknowledged offline and online, output <= %.1f V",
+                 proto::OV_CORRECT_VERIFY_V);
+      else if (cs == ::r4850::OvCorrection::FAILED)
+        ESP_LOGE(TAG, "Over-voltage correction FAILED: tripped");
     }
     if (ctl_->take_offline_event())
       offline_dirty_ = true;
@@ -416,7 +428,7 @@ void HuaweiR4850::dump_config() {
                 "  Start-up hold-off: rectifier heard for %" PRIu32 " ms before any TX\n"
                 "  Settings writes: %s\n"
                 "  Power off / on (01 31): %s\n"
-                "  Voltage hard max: %.1f V, over-voltage trip: %.1f V\n"
+                "  Voltage hard max: %.1f V, over-voltage trip: %.1f V (corrected to 48.0 V once per boot)\n"
                 "  Over-voltage trip: %s",
                 firmware_version_, cfg_.poll_interval_ms, cfg_.stale_ms, cfg_.startup_holdoff_ms, allow_writes_ ? "enabled" : "disabled",
                 allow_power_ ? "enabled" : "disabled",
@@ -518,6 +530,20 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
     j.null();
   j.key("voltage_hard_max_v").num(proto::HARD_MAX_VOLTAGE_V, 1);
   j.key("overvoltage_trip_threshold_v").num(proto::OVERVOLTAGE_TRIP_V, 1);
+  j.key("overvoltage_correction").obj();
+  j.key("state").str(::r4850::ov_correction_str(ctl_->ov_correction()));
+  j.key("detected_v");
+  if (ctl_->ov_correction() != ::r4850::OvCorrection::IDLE)
+    j.num(ctl_->ov_correction_value(), 2);
+  else
+    j.null();
+  j.key("verify_v").num(proto::OV_CORRECT_VERIFY_V, 1);
+  j.key("age_s");
+  if (ctl_->ov_correction() != ::r4850::OvCorrection::IDLE)
+    j.integer(int64_t(uint32_t(now - ctl_->ov_correction_at()) / 1000));
+  else
+    j.null();
+  j.end_obj();
   j.key("settings_writes").str(allow_writes_ ? "enabled" : "disabled");
   j.key("power_control").str(allow_power_ ? "enabled" : "disabled");
   // Alarm bit 9 (module shut down) from the latest telemetry; null without fresh telemetry.
@@ -567,6 +593,7 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
   j.key("unknown_fields").integer(c.unknown_fields);
   j.key("foreign_tx_ids").integer(c.foreign_tx_ids);
   j.key("overvoltage_trips").integer(c.overvoltage_trips);
+  j.key("overvoltage_corrections").integer(c.overvoltage_corrections);
   j.end_obj();
   j.key("load_raw");
   if (ctl_->ready_seen())

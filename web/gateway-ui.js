@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.6.0";
+const UI_VERSION = "0.7.0";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -65,6 +65,8 @@ main{display:grid;gap:14px;padding:14px;grid-template-columns:repeat(3,minmax(0,
 .ctl .msg b{display:block;font-size:14.5px}
 .ctl .msg span{color:var(--mute)}
 .card.ctlc{--accent:var(--red);background:color-mix(in srgb,var(--red) 10%,var(--card))}
+.card.ctlc.fix{--accent:var(--amber);background:color-mix(in srgb,var(--amber) 10%,var(--card))}
+.card.ctlc.fixed{--accent:var(--green);background:var(--card)}
 .act{font:inherit;font-weight:700;font-size:14px;padding:9px 14px;border-radius:10px;border:1px solid transparent;cursor:pointer;min-height:42px}
 .act.go{background:var(--green);color:#fff}.act.stop{background:var(--red);color:#fff}
 .act.ghost{background:none;border-color:var(--line);color:var(--fg);font-weight:600}
@@ -387,18 +389,36 @@ function stateWhy(can) {
   }[can.state] || "";
 }
 
-// The control card only appears for a latched over-voltage trip.
-let ctlKey = "";
+// The control card appears for a latched over-voltage trip, and for the over-voltage
+// correction (running, or done this boot until dismissed).
+let ctlKey = "", fixDismissed = false;
 function renderControl(st) {
-  const c = st.control;
-  $("ctl").hidden = !c.overvoltage_trip;
-  if (!c.overvoltage_trip) { ctlKey = ""; return; }
-  $("ctl-msg").innerHTML = `<b>⚠ Over-voltage trip: output read ${fmt(c.overvoltage_trip_v, 2)} V (trip above ${fmt(c.overvoltage_trip_threshold_v, 1)} V)</b>
-    <span>The gateway stopped all CAN transmissions at once; the rectifier returns to its offline values. Check the output with a meter and find the cause before clearing.</span>`;
-  if (ctlKey !== "trip") {
-    ctlKey = "trip";
-    $("ctl-btn").innerHTML = `<button class="act stop" id="b-clear">Clear trip</button>`;
-    $("b-clear").addEventListener("click", doClearTrip);
+  const c = st.control, oc = c.overvoltage_correction || {};
+  let key = "", cls = "", msg = "", btn = "";
+  if (c.overvoltage_trip) {
+    key = "trip";
+    msg = `<b>⚠ Over-voltage trip: output read ${fmt(c.overvoltage_trip_v, 2)} V (trip above ${fmt(c.overvoltage_trip_threshold_v, 1)} V)</b>
+      <span>${oc.state === "failed" ? "Writing 48.0 V did not bring the output down, so the gateway" : "The gateway"} stopped all CAN transmissions; the rectifier returns to its offline values. Check the output with a meter and find the cause before clearing.</span>`;
+    btn = `<button class="act stop" id="b-clear">Clear trip</button>`;
+  } else if (oc.state === "running") {
+    key = "fix"; cls = "fix";
+    msg = `<b>⚠ Over-voltage: output read ${fmt(oc.detected_v, 2)} V</b>
+      <span>Writing 48.0 V offline and online, then waiting for the output to fall to ${fmt(oc.verify_v, 1)} V or less.</span>`;
+  } else if (oc.state === "done" && !fixDismissed) {
+    key = "fixed"; cls = "fixed";
+    msg = `<b>Over-voltage corrected (${fmt(oc.detected_v, 2)} V, ${fmtAge(oc.age_s * 1000)} ago)</b>
+      <span>48.0 V was written offline and online, and the output came down. Check the meter before connecting anything.</span>`;
+    btn = `<button class="act ghost" id="b-dismiss">Dismiss</button>`;
+  }
+  $("ctl").hidden = !key;
+  if (!key) { ctlKey = ""; return; }
+  $("ctl").className = `card ctlc wide ${cls}`;
+  $("ctl-msg").innerHTML = msg;
+  if (ctlKey !== key) {
+    ctlKey = key;
+    $("ctl-btn").innerHTML = btn;
+    $("b-clear")?.addEventListener("click", doClearTrip);
+    $("b-dismiss")?.addEventListener("click", () => { fixDismissed = true; $("ctl").hidden = true; ctlKey = ""; });
   }
 }
 
