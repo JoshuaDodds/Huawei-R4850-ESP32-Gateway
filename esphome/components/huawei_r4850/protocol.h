@@ -57,8 +57,8 @@ static_assert(HARD_MAX_VOLTAGE_RAW == uint16_t(HARD_MAX_VOLTAGE_V * 1024), "raw 
 // the hard cap the offline voltage can only be 48.0 V.
 constexpr double ONLINE_VOLTAGE_MIN_V = 41.5;
 constexpr double OFFLINE_VOLTAGE_MIN_V = 48.0;
-// Current: raw = amps * 20, as in Craig Peacock's r4850.c (MAX_CURRENT_MULTIPLIER 20), which the
-// I verified as accurate on my unit. Other sources use 30 (or a ratio of the nominal
+// Current: raw = amps * 20, as in Craig Peacock's r4850.c (MAX_CURRENT_MULTIPLIER 20), verified
+// as accurate on an R4850G2. Other sources use 30 (or a ratio of the nominal
 // current, 1024 per 100 %). 20 is the conservative choice: for a given request it sends the
 // lowest raw value, so any error makes the real limit lower, never higher.
 constexpr double CURRENT_RAW_PER_A = 20.0;
@@ -275,7 +275,7 @@ inline Frame make_get_request(uint8_t reg) { return make_request(ID_GET, 0x01, r
 
 // ---- power off / on (register set 01 31, "emergency shutdown control") ----
 // Huawei's guide (0x131): 0x00 = default, 0x01 = shutdown. Layout `01 31 00 xx 00 00 00 00`.
-// Measured on my unit: 01 switches the output off (red LED) and it stays off without CAN; 00
+// Measured on an R4850G2: 01 switches the output off (red LED) and it stays off without CAN; 00
 // switches it back on at the stored voltage; a mains power cycle (about 30 s off) also clears
 // it. Neither value changes a voltage or current setting.
 constexpr uint8_t REG_POWER = 0x31;
@@ -294,7 +294,7 @@ inline bool control_ack_ok(const Frame &ack, const Frame &req) {
   return true;
 }
 // Alarm word (bytes 4..7 of the 01 83 frame, Huawei guide Appendix A) bit 9: module shut down.
-// Set on my unit while the output is switched off (and while mains power is failing).
+// Set on an R4850G2 while the output is switched off (and while mains power is failing).
 constexpr uint32_t ALARM_MODULE_SHUT_DOWN = 1u << 9;
 
 // ---- settings (register set 01 0x) ----

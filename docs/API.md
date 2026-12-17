@@ -1,20 +1,21 @@
 # REST API v1
 
-The gateway is a Wi-Fi station on my LAN, serving JSON over plain HTTP on port 80 under
-`/api/v1/`. The web UI and my other apps (the iCharger monitor) use it; there is no broker or
-cloud. It answers at `huawei-gateway.local`; I also gave it a fixed address on my router.
+The gateway joins the local network as a Wi-Fi station and serves JSON over plain HTTP on
+port 80 under `/api/v1/`. The web UI and client applications (such as the iCharger monitor) use
+this API; there is no broker or cloud service. The gateway answers at `huawei-gateway.local`; a
+DHCP reservation on the router gives it a fixed address.
 
-All endpoints below run on my R4850G2 (v0.3.0). The examples are real responses from my unit,
-except where they say "illustrative".
+Examples are real responses from the reference R4850G2 unless marked "illustrative".
 
+> [!IMPORTANT]
 > **48 V hard cap.** No voltage above 48.0 V can be encoded, online or offline
 > (`proto::HARD_MAX_VOLTAGE_V`, compile-time, host-tested). The rectifier accepts no offline
 > voltage below 48.0 V, so 48.0 V is the only voltage this API can write.
 
 ## Access and transport
 
-- No login. Anyone on my LAN can use the UI and the API. Plain HTTP: trusted LAN only. Never
-  expose the gateway to the internet.
+- No login: anyone on the LAN can use the UI and the API. The API is plain HTTP and intended for
+  a trusted LAN only. Never expose the gateway to the internet.
 - POST requests need a `Host` header that is an IP address, a `.local` name or a name without a
   dot (else 403 `host_not_allowed`). This blocks DNS-rebinding pages, which would otherwise pass
   the origin check below.
@@ -40,12 +41,12 @@ except where they say "illustrative".
 | POST | `/api/v1/diag/probe-settings` | `{"confirm":true}`: ask the rectifier to read 01 00/01/03/04 (0x82, read-only). Results in `/info` |
 | POST | `/api/v1/energy/reset` | Reset the Ah / Wh counters |
 
-For a client app that only needs data: poll `GET /api/v1/telemetry` once per second. `valid`
-tells whether to trust it.
+Client applications that only need data should poll `GET /api/v1/telemetry` once per second
+and check `valid` before using the values.
 
 ### GET /api/v1/telemetry
 
-From my unit (no load):
+Reference unit, no load:
 
 ```json
 {
@@ -86,9 +87,9 @@ The rectifier has two sets of values (beyondlogic, patagonaa):
   unit (see the start-up hold-off below).
 
 The rectifier **cannot be asked for its settings**: a 0x82 read of 01 00/01/03/04 answers with
-error status 0x21 and zeros (probed on my unit, 2026-12-16). So:
+error status 0x21 and zeros (probed on the reference unit, 2026-12-16). Therefore:
 
-- This gateway always writes both, offline first, then the same online value. They stay equal.
+- The gateway always writes both, offline first, then the same online value, so they stay equal.
 - Register **0x76** (telemetry) reads back the current limit in effect. Because online starts
   from offline and the two are kept equal, it reads back both. It may read lower if the rectifier
   derates (patagonaa: "set to and capable of").
@@ -166,15 +167,15 @@ value is stored, and it applies online at the next online entry.
 ### Current scaling
 
 Current is sent and reported as **raw = amps × 20**, like `MAX_CURRENT_MULTIPLIER` in Craig
-Peacock's r4850.c. I found it accurate on my unit. Some sources use 30, or a ratio of
+Peacock's r4850.c, verified as accurate on the reference unit. Some sources use 30, or a ratio of
 the nominal current (1024 = 100 %, i.e. 19.7 per amp at 52 A). 20 is the conservative choice:
 for a given request it sends the lowest raw value, so any error makes the real limit lower,
 never higher. `nominal_current_a` (from the info frame) is shown for information only.
 
 ### GET /api/v1/info
 
-Read once from the rectifier after polling starts (0x50 info, 0xD2 E-label). My unit (serial
-numbers replaced):
+Read once from the rectifier after polling starts (0x50 info, 0xD2 E-label). Reference unit,
+serial numbers masked:
 
 ```json
 {
@@ -196,7 +197,7 @@ numbers replaced):
 ```json
 {
   "schema_version": 1,
-  "firmware": {"name": "huawei-r4850-gateway", "version": "0.3.0", "esphome": "2026.12.0"},
+  "firmware": {"name": "huawei-r4850-gateway", "version": "0.8.1", "esphome": "2026.12.0"},
   "uptime_s": 3600,
   "wifi": {"connected": true, "ssid": "...", "rssi_dbm": -39, "ip": "192.0.2.10"},
   "control": {"state": "polling", "voltage_hard_max_v": 48.0,
@@ -238,8 +239,8 @@ numbers replaced):
 - **Start-up hold-off:** after every boot the TWAI controller is **listen-only** (no frames, ACK
   bits or error frames) until the rectifier has been heard for 20 s (`startup_holdoff`,
   5–120 s) without a gap over 2 s and without a "not ready" broadcast. If the rectifier is
-  silent for 10 s, the gateway stops transmitting and holds off again. My rectifier powers up at
-  46 V for a few seconds; polling during that time held it there.
+  silent for 10 s, the gateway stops transmitting and holds off again. The rectifier powers up at
+  46 V for a few seconds, and polling during that window holds it there.
 - **Over-voltage correction:** the first output reading above 48.8 V this boot, while polling,
   writes 48.0 V online (takes effect at once), then offline (persists), with the usual ACK
   checks and no retries, polling every 250 ms meanwhile. The output must read 48.5 V or less
@@ -264,7 +265,7 @@ time, no retries, timeout = unknown outcome). They need `allow_power_control: tr
 build (403 `power_control_disabled` otherwise). The register is 0x131 ("Emergency shutdown
 control", 0x00 default, 0x01 shutdown) in Huawei's guide.
 
-- On my unit power-off switches the output off (red LED) and it stays off, with or without CAN
+- Measured: power-off switches the output off (red LED) and it stays off, with or without CAN
   traffic. The gateway runs from that output and switches off with it. Switching the mains off
   for about 30 s and on again brings both back.
 - power-on switches the output back on at the stored offline voltage. It only helps when the

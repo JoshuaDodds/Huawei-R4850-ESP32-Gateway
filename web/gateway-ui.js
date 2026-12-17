@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.8.0";
+const UI_VERSION = "0.8.1";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];

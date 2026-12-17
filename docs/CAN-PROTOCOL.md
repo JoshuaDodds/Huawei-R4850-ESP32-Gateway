@@ -1,19 +1,21 @@
 # Huawei R4850G2 CAN protocol (as implemented)
 
+This page describes the subset of the Huawei R4850G2 CAN protocol that the gateway implements.
 Sources: Craig Peacock's GPL-3.0 [r4850.c](https://github.com/craigpeacock/Huawei_R4850G2_CAN)
-([my fork](https://github.com/JoshuaDodds/Huawei_R4850G2_CAN)), the MIT
+([fork](https://github.com/JoshuaDodds/Huawei_R4850G2_CAN)), the MIT-licensed
 [patagonaa/huawei-r48xx](https://github.com/patagonaa/huawei-r48xx) protocol notes, and the
 [beyondlogic review](https://www.beyondlogic.org/review-huawei-r4850g2-power-supply-53-5vdc-3kw/).
-"Measured" means seen on my unit. The code is in `esphome/components/huawei_r4850/protocol.h`
-and tested in `tests/test_main.cpp`.
+"Measured" refers to observations on the reference unit (see [Commissioning](COMMISSIONING.md)).
+The implementation is in `esphome/components/huawei_r4850/protocol.h`, with tests in
+`tests/test_main.cpp`.
 
 ## Bus
 
 Classical CAN 2.0B at 125 kbit/s, 29-bit extended IDs, DLC 8. Frames that are not extended,
 are RTR, or have a DLC other than 8 are counted as invalid and ignored. The ESP32-C5's TWAI
-controller runs through the ESP-IDF 6.1 node API (`twai_transport.*`). It is listen-only while
-in the start-up hold-off or silent (a failed over-voltage power off), and in normal mode while polling, with at most 3 hardware
-retries per frame.
+controller is driven through the ESP-IDF 6.1 node API (`twai_transport.*`). It is listen-only
+during the start-up hold-off and when silent (after a failed over-voltage power off), and in
+normal mode while polling, with at most 3 hardware retries per frame.
 
 ID layout (patagonaa): bits 28–23 protocol (0x21 controller ↔ PSU), 22–16 address, 15–8 command,
 7 direction (1 = to PSU), 0 "more frames follow".
@@ -56,11 +58,12 @@ Bytes 0–1 = `01 <register>`, bytes 4–7 = big-endian raw value.
 
 ## Info and E-label
 
-- Info register 00 01: `(bytes 4–5 & 0x3FF) / 2` = nominal current. Mine: 52 A. Only displayed.
+- Info register 00 01: `(bytes 4–5 & 0x3FF) / 2` = nominal current (52 A on the reference unit).
+  Display only.
 - 00 02: serial; 00 03 + 00 04: ASCII barcode; 00 05: hardware / DC-DC / PFC versions; 00 06:
   slot.
 - E-label: about 300 bytes of `Key=Value` text (BoardType, BarCode, Item, Description,
-  Manufactured, VendorName, ...). Mine arrives in 51 frames.
+  Manufactured, VendorName, ...), 51 frames on the reference unit.
 
 ## Settings (0x108180FE)
 
@@ -80,7 +83,7 @@ Payload `01 <register> 00 00 00 00 <hi> <lo>`.
 - Encoding truncates: the raw value never exceeds the request.
 - Current scale: 20 per amp, as `MAX_CURRENT_MULTIPLIER` in r4850.c. Other sources use 30, or
   1024 per 100 % of nominal (19.7 per amp at 52 A). 20 sends the lowest raw value for a given
-  request, and it is accurate on my unit.
+  request, and it is accurate on the reference unit.
 - Response 0x1081807E: success = byte 0 `0x01` and the same register and raw value. Anything
   else with byte 0 ≠ `0x01` is a rejection. A success with another value is a mismatch.
 - One command at a time, 1 s ACK timeout, no retries, at least 300 ms between commands.
@@ -89,10 +92,10 @@ Payload `01 <register> 00 00 00 00 <hi> <lo>`.
 
 `01 31 00 01 00 00 00 00` switches the output off, `01 31 00 00 00 00 00 00` back on. Huawei's
 guide calls 0x131 "Emergency shutdown control" (0x00 default, 0x01 shutdown). The ACK echoes the
-request with byte 0 = `01`. On my unit the output stays off with or without CAN traffic (red
+request with byte 0 = `01`. Measured: the output stays off with or without CAN traffic (red
 LED), alarm bit 9 (module shut down) is set, and a mains power cycle of about 30 s clears it.
-Standby (01 32 = 01) is not used: my unit switches itself back on about 66 s after the last CAN
-frame.
+Standby (01 32 = 01) is not used, because the rectifier switches itself back on about 66 s after
+the last CAN frame.
 
 ## Get (0x108182FE): settings are not readable
 

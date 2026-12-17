@@ -18,7 +18,7 @@
 substitutions:
   name: huawei-gateway
   # Project version, kept equal to ../VERSION by tools/bump_version.py. Shown in the UI footer.
-  version: "0.8.0"
+  version: "0.8.1"
   can_tx_pin: GPIO4
   can_rx_pin: GPIO5
   # "true" builds a strictly passive image: the CAN controller never leaves listen-only, so it
