@@ -11,11 +11,13 @@ except where they say "illustrative".
 > (`proto::HARD_MAX_VOLTAGE_V`, compile-time, host-tested). The rectifier accepts no offline
 > voltage below 48.0 V, so 48.0 V is the only voltage this API can write.
 
-## Authentication and transport
+## Access and transport
 
-- HTTP basic auth (`web_username` / `web_password` in `esphome/secrets.yaml`) on every endpoint,
-  the web UI and ESPHome's own entity endpoints. `curl -u user:pass ...`.
-- Plain HTTP: trusted LAN only. Never expose the gateway to the internet.
+- No login. Anyone on my LAN can use the UI and the API. Plain HTTP: trusted LAN only. Never
+  expose the gateway to the internet.
+- POST requests need a `Host` header that is an IP address, a `.local` name or a name without a
+  dot (else 403 `host_not_allowed`). This blocks DNS-rebinding pages, which would otherwise pass
+  the origin check below.
 - Cross-origin browser requests are rejected by ESPHome's origin check (blocks CSRF from other
   pages). Requests without an `Origin` header (curl, ESP32 HTTP clients) are allowed.
 - ESPHome's web server registers only GET, POST and OPTIONS: writes use **POST**.
@@ -125,7 +127,7 @@ Exactly one of `current_a` / `voltage_v`, plus `"confirm": true` (the offline va
 the rectifier's memory):
 
 ```bash
-curl -u admin:PASS -H 'Content-Type: application/json' \
+curl -H 'Content-Type: application/json' \
      -d '{"current_a":20,"confirm":true}' http://huawei-gateway.local/api/v1/settings
 ```
 
@@ -244,7 +246,7 @@ numbers replaced):
 
 ### Other errors
 
-`{"error":"code","message":"..."}`. 401: missing or wrong credentials (ESPHome). 404: unknown
+`{"error":"code","message":"..."}`. 403: `host_not_allowed` (POST). 404: unknown
 path. 405: wrong method. 413: body over 256 bytes. 409 on rearm: `overvoltage_trip_latched`; on
 clear-trip: `not_released`.
 
