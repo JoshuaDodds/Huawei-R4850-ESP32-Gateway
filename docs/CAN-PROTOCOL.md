@@ -75,7 +75,8 @@ Payload `01 <register> 00 00 00 00 <hi> <lo>`.
 
 - 48.0 V (`HARD_MAX_VOLTAGE_V`) is a compile-time ceiling in `encode_setting()`, checked on the
   value and on the encoded raw word. The rectifier's offline minimum is 48.0 V.
-- No other register (OVP 01 02, fan, standby, ...) can be encoded.
+- No other register (OVP 01 02, fan, standby, ...) can be encoded. Standby (01 32 = 01) and the
+  emergency shutdown test (01 31) are separate fixed frames in `protocol.h`.
 - Encoding truncates: the raw value never exceeds the request.
 - Current scale: 20 per amp, as `MAX_CURRENT_MULTIPLIER` in r4850.c. Other sources use 30, or
   1024 per 100 % of nominal (19.7 per amp at 52 A). 20 sends the lowest raw value for a given

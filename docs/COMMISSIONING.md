@@ -28,7 +28,8 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | Start polling (UI or API, confirmed) | Sends the telemetry request every second, plus info and E-label once. Never sends a setting |
 | Output above 48.8 V | Releases at once and latches an over-voltage trip (stored across reboots). Polling stays blocked until I clear the trip |
 | Settings change (UI or API, confirmed) | Writes offline, then the same online value; waits for each ACK. No retries; no answer = unknown outcome, further writes blocked until I acknowledge it |
-| Power off (UI or API, confirmed; experimental) | Sends standby (01 32 = 01) once. The output switches off, and the gateway with it. A mains power cycle brings both back |
+| Power off (UI or API, confirmed; experimental) | Sends standby (01 32 = 01) once. The output switches off, and the gateway with it. The rectifier switches back on by itself about 66 s later |
+| Emergency off / Send 00 (test card, confirmed; test firmware only) | Sends 01 31 = 01 or 01 31 = 00 once |
 | Wi-Fi lost | Keeps polling on CAN, sends nothing else |
 | CAN lost / bus-off | Telemetry goes stale, writes are refused; the controller recovers by itself with backoff |
 | Gateway reboot | Restores the release latch and trip; never replays a setting |
@@ -63,6 +64,7 @@ absolute maximum input. The gateway can only ever send 48.0 V (see [AGENTS.md](.
 | 2026-12-16 | Mains power cycles: gateway released, or gateway unpowered during power-up | Meter: 46.11 V for a few seconds, then 48.11 V |
 | 2026-12-16 | Two mains power cycles with the start-up hold-off (v0.3.1): one immediate, one after 2 min off | Meter: 46 V briefly, then 48.11 V. First gateway reading 48.11–48.13 V, no settings written. Bit 15 set for about 4 s after the first poll, then clear. 0 bus errors |
 | 2026-12-16 | Mains off, gateway polling (v0.3.1) | The rectifier answers while the output falls from 48 V to about 13 V over about 8 s, with bits 3, 9, 17 and 29 set (protection shutdown, shut down, input undervoltage, input power failure). Then the gateway loses power |
+| 2026-12-16 | Power off (standby, v0.4.2), four times, gateway on the buck converter | Each ACKed `01 32 00 01 00 00 00 00`. The output fell to 0 V within about 9 s and the gateway lost power. The rectifier switched back on by itself about 66 s after the gateway's last CAN frame, at 48.13 V. The gateway then held off, polled and sent no command |
 
 I stored my offline voltage of 48 V with r4850.c (`-s`) before this gateway existed. With those
 stored values, 0x76 reads 50.0 A.

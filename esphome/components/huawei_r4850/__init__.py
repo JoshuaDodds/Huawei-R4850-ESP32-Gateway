@@ -22,6 +22,7 @@ CONF_PUBLISH_INTERVAL = "publish_interval"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_ALLOW_SETTINGS_WRITES = "allow_settings_writes"
 CONF_ALLOW_STANDBY = "allow_standby"
+CONF_ALLOW_EMERGENCY_TEST = "allow_emergency_test"
 
 huawei_ns = cg.esphome_ns.namespace("huawei_r4850")
 HuaweiR4850 = huawei_ns.class_("HuaweiR4850", cg.Component)
@@ -54,6 +55,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_ALLOW_SETTINGS_WRITES, default=False): cv.boolean,
         # EXPERIMENTAL: POST /api/v1/control/standby switches the rectifier output off (01 32)
         cv.Optional(CONF_ALLOW_STANDBY, default=False): cv.boolean,
+        # TEST ONLY: POST /api/v1/control/emergency-off|-clear (01 31 = 01 / 00)
+        cv.Optional(CONF_ALLOW_EMERGENCY_TEST, default=False): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -82,3 +85,4 @@ async def to_code(config):
     cg.add(var.set_firmware_version(config[CONF_FIRMWARE_VERSION]))
     cg.add(var.set_allow_settings_writes(config[CONF_ALLOW_SETTINGS_WRITES]))
     cg.add(var.set_allow_standby(config[CONF_ALLOW_STANDBY]))
+    cg.add(var.set_allow_emergency_test(config[CONF_ALLOW_EMERGENCY_TEST]))

@@ -280,15 +280,27 @@ inline Frame make_standby_request() {
   f.data[3] = 0x01;
   return f;
 }
-// Success: status 0x01 and the request echoed (bytes 1..7).
-inline bool standby_ack_ok(const Frame &ack) {
-  const Frame req = make_standby_request();
+// Success for a control command: status 0x01 and the request echoed (bytes 1..7).
+inline bool control_ack_ok(const Frame &ack, const Frame &req) {
   if (classify(ack) != FrameKind::SET_ACK || ack.data[0] != 0x01)
     return false;
   for (int i = 1; i < 8; i++)
     if (ack.data[i] != req.data[i])
       return false;
   return true;
+}
+inline bool standby_ack_ok(const Frame &ack) { return control_ack_ok(ack, make_standby_request()); }
+
+// ---- emergency shutdown (register set 01 31), TEST ONLY ----
+// Huawei's guide (0x131): "Emergency shutdown control", 0x00 = default, 0x01 = shutdown. Not
+// documented for the R4850G2 anywhere I found. Same layout as 01 32: `01 31 00 xx 00 00 00 00`.
+// Built only to test how my unit behaves; both values switch the output off or leave it as is,
+// neither changes a voltage or current setting.
+constexpr uint8_t REG_EMERGENCY = 0x31;
+inline Frame make_emergency_request(bool shutdown) {
+  Frame f = make_request(ID_SET, 0x01, REG_EMERGENCY);
+  f.data[3] = shutdown ? 0x01 : 0x00;
+  return f;
 }
 
 // ---- settings (register set 01 0x) ----

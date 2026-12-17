@@ -4,7 +4,7 @@
 // Self-contained: no external assets (the fallback hotspot has no internet).
 
 // Project version, kept equal to ../VERSION by tools/bump_version.py.
-const UI_VERSION = "0.4.2";
+const UI_VERSION = "0.5.1";
 const POLL_MS = 1000;
 const THEME_KEY = "r4850.theme";
 const THEMES = ["auto", "light", "dark"];
@@ -59,6 +59,10 @@ main{display:grid;gap:14px;padding:14px;grid-template-columns:repeat(3,minmax(0,
 #ctl-btn{display:flex;gap:8px}
 #ctl-btn .act{flex:1 1 0;min-width:0;white-space:nowrap}
 .act.off{background:none;border-color:var(--red);color:var(--red)}
+.card.emg{--accent:var(--red)}
+.emg .row{display:flex;gap:8px;margin-top:10px}.emg .row .act{flex:1 1 0;min-width:0;white-space:nowrap}
+.emg p{margin:0 0 6px;font-size:13px;color:var(--mute)}
+.emg #e-last{font-size:13px;margin-top:8px;font-weight:600}
 .ctl .msg{flex:1 1 260px;font-size:13.5px}
 .ctl .msg b{display:block;font-size:14.5px}
 .ctl .msg span{color:var(--mute)}
@@ -203,6 +207,15 @@ function buildPage() {
 <main>
   <section id="ctl" class="card ctlc wide"><div class="ctl"><div class="msg" id="ctl-msg"><b>Connecting…</b></div>
     <div id="ctl-btn"></div></div></section>
+
+  <section class="card emg wide" id="emg-card" hidden>
+    <div class="titlebar"><div class="title">Emergency shutdown test (01 31)</div><span class="badge bad">test</span></div>
+    <p>Test firmware only. Power the gateway from USB with the buck converter disconnected.</p>
+    ${kv([["Output", "e-out", "V"], ["Ready", "e-ready"], ["Alarm word (bytes 4..7)", "e-bits"], ["Alarm bits set", "e-decode"]])}
+    <div class="row"><button class="act ghost" id="b-e-clear">Send 00 (clear)</button>
+      <button class="act off" id="b-e-off">Emergency off</button></div>
+    <div id="e-last"></div>
+  </section>
 
   <section class="card in">
     <div class="titlebar"><div class="title">Input</div><span class="badge" id="in-badge">AC</span></div>
@@ -421,6 +434,31 @@ function renderControl(st) {
   }
 }
 
+// Alarm word bits (Huawei CAN protocol guide, Appendix A) seen on my unit so far.
+const ALARM_BITS = { 3: "protection shutdown", 9: "module shut down", 15: "CAN quality poor",
+  17: "input undervoltage", 29: "input power failure" };
+function renderEmergency(st, t) {
+  const card = $("emg-card"), c = st.control, can = st.can;
+  card.hidden = c.emergency_test !== "enabled";
+  if (card.hidden) return;
+  const polling = !c.release_latched && !c.overvoltage_trip;
+  $("b-e-clear").disabled = !polling;
+  $("b-e-off").disabled = !(polling && can.state === "online");
+  $("e-out").textContent = t?.output_voltage_v == null ? "—" : fmt(t.output_voltage_v, 2);
+  $("e-ready").textContent = t?.ready === true ? "yes" : t?.ready === false ? "no" : "—";
+  const sb = t?.status_bits;
+  if (sb) {
+    const w = parseInt(sb.slice(-8), 16);
+    const set = [];
+    for (let b = 0; b < 32; b++) if (w & (1 << b)) set.push(ALARM_BITS[b] ? `${b} ${ALARM_BITS[b]}` : `${b}`);
+    $("e-bits").textContent = sb.slice(-8);
+    $("e-decode").textContent = set.length ? set.join(", ") : "none";
+  } else {
+    $("e-bits").textContent = "—";
+    $("e-decode").textContent = "—";
+  }
+}
+
 const T_DEC = {
   input_voltage_v: 1, input_current_a: 2, input_power_w: 0, input_frequency_hz: 2, input_temperature_c: 1,
   output_voltage_v: 2, output_current_a: 2, output_current_filtered_a: 2, output_power_w: 1, max_output_current_a: 2, output_ah: 3, output_wh: 1,
@@ -559,6 +597,7 @@ async function refresh() {
     lastStatus = st;
     setState(st.control.overvoltage_trip ? "trip" : st.can.state);
     renderControl(st);
+    renderEmergency(st, t);
     renderTelemetry(t, st);
     renderSettings(s);
     renderCan(st);
@@ -673,6 +712,36 @@ async function doStandby() {
   catch (e) { toast(`Standby: ${e.message}`, "bad", 10000); }
 }
 
+async function doEmergency(off) {
+  const okd = await confirmDlg(off ? {
+    title: "Emergency shutdown (01 31 = 01)?",
+    body: `<p><b>Test only.</b> The rectifier output should switch off. Nobody documents how long it stays off on an R4850G2.</p>
+      <ul><li>If this gateway runs from the rectifier output, it switches off too and cannot send 01 31 = 00.</li>
+      <li>The way back: Send 00 (clear) from here, or a mains power cycle.</li></ul>`,
+    ack: "The gateway runs from USB and nothing important is on the output.", ok: "Emergency off", okClass: "stop",
+  } : {
+    title: "Send 01 31 = 00?",
+    body: `<p><b>Test only.</b> 00 is the default value.</p>
+      <ul><li>On a running rectifier it should change nothing. A refusal means my unit doesn't support 01 31.</li>
+      <li>After an emergency shutdown it should switch the output back on, at the stored offline voltage.</li>
+      <li>During the start-up hold-off this ends the hold-off and starts polling first.</li></ul>`,
+    ack: "I know what is connected to the rectifier output.", ok: "Send 00",
+  });
+  if (!okd) return;
+  const name = off ? "Emergency off" : "01 31 = 00";
+  const stamp = new Date().toLocaleTimeString();
+  toast(`Sending ${name}…`, "info", 8000);
+  try {
+    const r = await post(`/api/v1/control/emergency-${off ? "off" : "clear"}`, { confirm: true });
+    toast(`${name}: ${r.message}`, "ok", 10000);
+    $("e-last").textContent = `${stamp} ${name}: ${r.result}, ACK byte 0 = ${r.ack_byte0 ?? "—"}`;
+  } catch (e) {
+    toast(`${name}: ${e.message}`, "bad", 10000);
+    $("e-last").textContent = `${stamp} ${name}: ${e.body?.result ?? e.status ?? "error"}` +
+      (e.body?.ack_byte0 ? `, ACK byte 0 = ${e.body.ack_byte0}` : "") + ` (${e.message})`;
+  }
+}
+
 async function doClearTrip() {
   const okd = await confirmDlg({
     title: "Clear the over-voltage trip?",
@@ -684,4 +753,6 @@ async function doClearTrip() {
 
 buildPage();
 $("can-det").addEventListener("toggle", () => { if (lastStatus) renderCan(lastStatus); });
+$("b-e-clear").addEventListener("click", () => doEmergency(false));
+$("b-e-off").addEventListener("click", () => doEmergency(true));
 refresh();

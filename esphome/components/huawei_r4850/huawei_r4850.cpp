@@ -431,9 +431,11 @@ void HuaweiR4850::dump_config() {
                 "  Stale after: %" PRIu32 " ms\n"
                 "  Start-up hold-off: rectifier heard for %" PRIu32 " ms before any TX\n"
                 "  Settings writes: %s\n"
+                "  Standby (01 32): %s, emergency test (01 31): %s\n"
                 "  Voltage hard max: %.1f V, over-voltage trip: %.1f V\n"
                 "  Release latch: %s%s",
                 firmware_version_, cfg_.poll_interval_ms, cfg_.stale_ms, cfg_.startup_holdoff_ms, allow_writes_ ? "enabled" : "disabled",
+                allow_standby_ ? "enabled" : "disabled", allow_emergency_test_ ? "enabled" : "disabled",
                 proto::HARD_MAX_VOLTAGE_V,
                 proto::OVERVOLTAGE_TRIP_V,
                 (ctl_ != nullptr && ctl_->released()) ? "released" : "polling",
@@ -537,6 +539,7 @@ std::string HuaweiR4850::status_json_(uint32_t now) {
   j.key("overvoltage_trip_threshold_v").num(proto::OVERVOLTAGE_TRIP_V, 1);
   j.key("settings_writes").str(allow_writes_ ? "enabled" : "disabled");
   j.key("standby").str(allow_standby_ ? "enabled" : "disabled");  // EXPERIMENTAL
+  j.key("emergency_test").str(allow_emergency_test_ ? "enabled" : "disabled");  // TEST ONLY
   j.key("policy").str("hold");  // client/Wi-Fi loss: keep polling, no writes (no lease yet)
   j.end_obj();
 
@@ -639,7 +642,9 @@ void command_obj(Json &j, const ::r4850::Command &c, uint32_t now, bool unresolv
     return;
   }
   j.key("seq").integer(c.seq);
-  j.key("setting").str(c.kind == ::r4850::CmdKind::STANDBY ? "standby" : proto::setting_key(c.setting));
+  j.key("setting").str(c.kind == ::r4850::CmdKind::STANDBY     ? "standby"
+                       : c.kind == ::r4850::CmdKind::EMERGENCY ? (c.raw ? "emergency_off" : "emergency_clear")
+                                                               : proto::setting_key(c.setting));
   j.key("requested").num(c.requested, 3);
   j.key("raw").integer(c.raw);
   j.key("state").str(::r4850::cmd_state_str(c.state));
@@ -838,6 +843,37 @@ HuaweiR4850::CmdOutcome HuaweiR4850::run_standby_() {
     ESP_LOGW(TAG, "Standby acknowledged");
   else
     ESP_LOGE(TAG, "Standby: %s", ::r4850::cmd_state_str(o.cmd.state));
+  return o;
+}
+
+// TEST ONLY: 01 31 = 01 (shutdown) or 00 (default). For 00 the start-up hold-off is ended first:
+// while the output is off the rectifier may report "not ready", and the hold-off would never end.
+// Then it waits up to 6 s for polling to give live telemetry (nothing is sent before that).
+HuaweiR4850::CmdOutcome HuaweiR4850::run_emergency_(bool shutdown) {
+  CmdOutcome o;
+  uint32_t seq = 0;
+  const uint32_t start = millis();
+  for (;;) {
+    {
+      LockGuard g(lock_);
+      if (!shutdown && !ctl_->released() && ctl_->end_holdoff(millis()))
+        ESP_LOGW(TAG, "Start-up hold-off ended by request (01 31 = 00 test): polling now");
+      o.submit = ctl_->submit_emergency(shutdown, millis(), &seq);
+    }
+    const bool waitable = o.submit == SubmitResult::RATE_LIMITED ||
+                          (!shutdown && o.submit == SubmitResult::CAN_NOT_READY);
+    if (!waitable || millis() - start > 6000)
+      break;
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+  if (o.submit != SubmitResult::ACCEPTED)
+    return o;
+  ESP_LOGW(TAG, "EMERGENCY %s requested (01 31 = %02X, cmd %" PRIu32 ")", shutdown ? "SHUTDOWN" : "CLEAR",
+           shutdown ? 1u : 0u, seq);
+  o = wait_command_(o, seq);
+  if (o.cmd.seq == seq)
+    ESP_LOGW(TAG, "Emergency %s: %s (ACK byte0 %02X)", shutdown ? "shutdown" : "clear",
+             ::r4850::cmd_state_str(o.cmd.state), o.cmd.ack_status);
   return o;
 }
 
@@ -1042,6 +1078,43 @@ void HuaweiR4850::handleRequest(AsyncWebServerRequest *request) {
       code = outcome_code(o.cmd.state, &msg);
       if (code == 200)
         msg = "standby acknowledged: the output switches off, and this gateway with it";
+    }
+    j.key("message").str(msg).end_obj();
+    return send_json(request, code, j.take());
+  }
+  if (url == "/api/v1/control/emergency-off" || url == "/api/v1/control/emergency-clear") {
+    // TEST ONLY: 01 31 (emergency shutdown control): -off sends 01, -clear sends 00 (default).
+    const bool shutdown = url == "/api/v1/control/emergency-off";
+    if (!post)
+      return send_error(request, 405, "method_not_allowed", "use POST");
+    if (!allow_emergency_test_)
+      return send_error(request, 403, "emergency_test_disabled",
+                        "the emergency shutdown test is disabled in this build (allow_emergency_test)");
+    if (too_large)
+      return send_error(request, 413, "body_too_large", "body over 256 bytes");
+    if (!is_confirm_body(body))
+      return send_error(request, 400, "confirm_required", "send {\"confirm\":true}");
+    const CmdOutcome o = run_emergency_(shutdown);
+    Json j;
+    j.obj().key("command").str(shutdown ? "emergency_off" : "emergency_clear");
+    int code;
+    const char *msg;
+    if (o.submit != SubmitResult::ACCEPTED) {
+      j.key("result").str(::r4850::submit_result_str(o.submit));
+      code = (o.submit == SubmitResult::CAN_NOT_READY || o.submit == SubmitResult::HOLDOFF) ? 503 : 409;
+      msg = "not possible now: nothing sent";
+    } else {
+      j.key("result").str(::r4850::cmd_state_str(o.cmd.state));
+      if (o.cmd.state == CmdState::OK || o.cmd.state == CmdState::REJECTED || o.cmd.state == CmdState::MISMATCH) {
+        char b[4];
+        std::snprintf(b, sizeof(b), "%02X", o.cmd.ack_status);
+        j.key("ack_byte0").str(b);
+      }
+      code = outcome_code(o.cmd.state, &msg);
+      if (code == 200)
+        msg = shutdown ? "emergency shutdown acknowledged" : "01 31 = 00 acknowledged";
+      else if (code == 422)
+        msg = "the rectifier refused it: nothing changed";
     }
     j.key("message").str(msg).end_obj();
     return send_json(request, code, j.take());

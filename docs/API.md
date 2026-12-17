@@ -38,6 +38,8 @@ except where they say "illustrative".
 | POST | `/api/v1/control/release` | Latch release: stop **all** CAN transmissions. No body, always available |
 | POST | `/api/v1/control/rearm` | `{"confirm":true}`: start polling. Never replays a setting. 409 while a trip is latched |
 | POST | `/api/v1/control/standby` | **Experimental.** `{"confirm":true}`: switch the rectifier output off (01 32 = 01). The gateway switches off with it |
+| POST | `/api/v1/control/emergency-off` | **Test only.** `{"confirm":true}`: send 01 31 = 01 (emergency shutdown) |
+| POST | `/api/v1/control/emergency-clear` | **Test only.** `{"confirm":true}`: send 01 31 = 00 (the default) |
 | POST | `/api/v1/control/clear-trip` | `{"confirm":true}`: clear a latched over-voltage trip (only while released; does not rearm) |
 | POST | `/api/v1/diag/probe-settings` | `{"confirm":true}`: ask the rectifier to read 01 00/01/03/04 (0x82, read-only). Results in `/info` |
 | POST | `/api/v1/energy/reset` | Reset the Ah / Wh counters |
@@ -74,7 +76,7 @@ From my unit (no load):
 - `status_bits`: bytes 2..7 of the 01 83 frame that ends each telemetry set, as hex (all zero is
   normal). Bytes 4..7 are the 32-bit alarm/status word of Huawei's CAN protocol guide,
   Appendix A (in patagonaa's repository), e.g. `00008000` = bit 15, CAN communication quality
-  poor. The UI does not decode them.
+  poor. The emergency test card in the UI lists the bits that are set.
 - `state`: `released`, `holdoff`, `starting`, `online`, `stale`, `bus_off`.
 
 ### Settings
@@ -253,8 +255,9 @@ time, no retries, timeout = unknown outcome). It needs `allow_standby: true` in 
 `standby_disabled` otherwise). The register comes from patagonaa (`01 32`: 00 = on, 01 =
 standby, not marked persistent) and Huawei's guide (0x132, "normal single power on/off
 operation"). The gateway never sends "on": it runs from the rectifier output and switches off
-with it, and a mains power cycle of the rectifier brings both back. I have not tested this on
-my unit yet.
+with it, and a mains power cycle of the rectifier brings both back. On my unit the output
+switches off within about 9 s and comes back by itself about 66 s after the gateway's last
+CAN frame, at the stored voltage (see [COMMISSIONING.md](COMMISSIONING.md)).
 
 ```json
 {"command": "standby", "result": "ok",
@@ -263,9 +266,30 @@ my unit yet.
 
 `control.standby` in `/api/v1/status` is `enabled` or `disabled`.
 
+### Emergency shutdown (test only)
+
+`POST /api/v1/control/emergency-off` sends `0x108180FE 01 31 00 01 00 00 00 00`, and
+`POST /api/v1/control/emergency-clear` sends `01 31 00 00 00 00 00 00`. Both take
+`{"confirm":true}` and need `allow_emergency_test: true` in the build (403
+`emergency_test_disabled` otherwise). Same gates and outcomes as standby. The only source for
+the register is Huawei's guide (0x131, "Emergency shutdown control", 0x00 default, 0x01
+shutdown).
+
+- `emergency-clear` ends the start-up hold-off first if it is active (the rectifier may report
+  "not ready" while its output is off, so the hold-off would never end), then waits up to 6 s
+  for live telemetry. Nothing is sent before that.
+- The response carries `ack_byte0` (`01` = accepted) when the rectifier answered.
+
+```json
+{"command": "emergency_clear", "result": "ok", "ack_byte0": "01", "message": "01 31 = 00 acknowledged"}
+```
+
+`control.emergency_test` in `/api/v1/status` is `enabled` or `disabled`.
+
 ### Other errors
 
-`{"error":"code","message":"..."}`. 403: `host_not_allowed` (POST). 404: unknown
+`{"error":"code","message":"..."}`. 403: `host_not_allowed` (POST), `standby_disabled`,
+`emergency_test_disabled`. 404: unknown
 path. 405: wrong method. 413: body over 256 bytes. 409 on rearm: `overvoltage_trip_latched`; on
 clear-trip: `not_released`.
 

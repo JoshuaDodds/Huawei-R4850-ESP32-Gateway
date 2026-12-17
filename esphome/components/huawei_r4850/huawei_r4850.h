@@ -45,6 +45,7 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   void set_firmware_version(const char *v) { firmware_version_ = v; }
   void set_allow_settings_writes(bool v) { allow_writes_ = v; }
   void set_allow_standby(bool v) { allow_standby_ = v; }
+  void set_allow_emergency_test(bool v) { allow_emergency_test_ = v; }
 
 #ifdef USE_SENSOR
   void set_field_sensor(uint8_t field, sensor::Sensor *s) {
@@ -117,6 +118,7 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   };
   CmdOutcome run_command_(proto::Setting s, double value);
   CmdOutcome run_standby_();
+  CmdOutcome run_emergency_(bool shutdown);
   CmdOutcome wait_command_(CmdOutcome o, uint32_t seq);
   void handle_setting_(AsyncWebServerRequest *request, const std::string &body);
 
@@ -134,6 +136,7 @@ class HuaweiR4850 final : public Component, public AsyncWebHandler {
   bool offline_dirty_{false};
   bool allow_writes_{false};
   bool allow_standby_{false};  // EXPERIMENTAL: POST /api/v1/control/standby
+  bool allow_emergency_test_{false};  // TEST ONLY: POST /api/v1/control/emergency-off|-clear
   bool latch_dirty_{false};
   bool latch_restored_{false};   // false: no valid stored latch, defaulted to released
   uint32_t publish_interval_ms_{1000};

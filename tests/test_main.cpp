@@ -1023,6 +1023,101 @@ void test_host_allowed() {
   CHECK(!host_allowed(":80"));
 }
 
+// ---------------------------------------------------------------- emergency shutdown (test only)
+static size_t count_emergency(const FakeBus &bus) {
+  size_t n = 0;
+  for (const auto &f : bus.sent)
+    n += f.id == ID_SET && f.data[1] == 0x31;
+  return n;
+}
+
+static void test_emergency_frames() {
+  const Frame off = make_emergency_request(true), clr = make_emergency_request(false);
+  CHECK(off.id == ID_SET && off.extended && off.len == 8);
+  CHECK(data_is(off, {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}));
+  CHECK(data_is(clr, {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}));
+  CHECK(control_ack_ok(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}), off));
+  CHECK(!control_ack_ok(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}), off));
+  CHECK(control_ack_ok(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}), clr));
+  CHECK(!control_ack_ok(frame(ID_SET_ACK, {0x21, 0x31, 0x00, 0x00, 0, 0, 0, 0}), clr));
+  CHECK(!control_ack_ok(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x01, 0, 0, 0, 0}), off));  // standby ACK
+}
+
+static void test_emergency_commands() {
+  {  // clear (00) acknowledged, then shutdown (01) acknowledged; nothing else is written
+    FakeBus bus;
+    ControllerConfig cfg{1000, 3000};
+    cfg.command_gap_ms = 0;
+    Controller c(cfg, bus.fn());
+    online(c, 0);
+    c.loop(0);
+    uint32_t seq = 0;
+    CHECK(c.submit_emergency(false, 10, &seq) == SubmitResult::ACCEPTED && seq != 0);
+    CHECK(c.submit_standby(10) == SubmitResult::BUSY);
+    c.loop(40);
+    CHECK(data_is(bus.sent.back(), {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}));
+    CHECK(c.command().kind == CmdKind::EMERGENCY && c.command().raw == 0);
+    c.on_frame(frame(ID_SET_ACK, {0x01, 0x32, 0x00, 0x00, 0, 0, 0, 0}), 50);  // other register: stray
+    CHECK(c.command().state == CmdState::SENT);
+    c.on_frame(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x00, 0, 0, 0, 0}), 60);
+    CHECK(c.command().state == CmdState::OK);
+    CHECK(c.submit_emergency(true, 70) == SubmitResult::ACCEPTED);
+    c.loop(100);
+    CHECK(data_is(bus.sent.back(), {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}));
+    c.on_frame(frame(ID_SET_ACK, {0x01, 0x31, 0x00, 0x01, 0, 0, 0, 0}), 120);
+    CHECK(c.command().state == CmdState::OK && c.command().raw == 1);
+    CHECK(count_emergency(bus) == 2);
+    for (Setting st : ALL_SETTINGS)
+      CHECK(!c.known(st).known);
+    for (const auto &f : bus.sent)
+      CHECK(f.id == ID_POLL || (f.id == ID_SET && f.data[1] == 0x31));
+  }
+  {  // unsupported: refused by the rectifier
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    online(c, 0);
+    c.loop(0);
+    CHECK(c.submit_emergency(false, 10) == SubmitResult::ACCEPTED);
+    c.loop(40);
+    c.on_frame(frame(ID_SET_ACK, {0x23, 0x31, 0x00, 0x00, 0, 0, 0, 0}), 60);
+    CHECK(c.command().state == CmdState::REJECTED && c.command().ack_status == 0x23);
+  }
+  {  // released / no telemetry / hold-off: refused, nothing sent
+    FakeBus bus;
+    Controller c({1000, 3000}, bus.fn());
+    CHECK(c.submit_emergency(true, 0) == SubmitResult::RELEASED);
+    c.set_released(false, 0);
+    CHECK(c.submit_emergency(true, 0) == SubmitResult::CAN_NOT_READY);
+    FakeBus bus2;
+    Controller h(holdoff_cfg(), bus2.fn());
+    h.set_released(false, 0);
+    CHECK(h.submit_emergency(false, 0) == SubmitResult::HOLDOFF);
+    CHECK(count_emergency(bus) == 0 && bus2.sent.empty());
+  }
+}
+
+// The rectifier reports "not ready" while its output is off, so the hold-off never ends by
+// itself; end_holdoff() starts polling at once.
+static void test_end_holdoff() {
+  FakeBus bus;
+  Controller c(holdoff_cfg(), bus.fn());
+  c.set_released(false, 0);
+  uint32_t t = 0;
+  for (; t < 30000; t += 10) {
+    if (t % 400 == 0)
+      c.on_frame(bcast(false), t);
+    c.loop(t);
+  }
+  CHECK(c.holdoff_active());
+  CHECK(bus.sent.empty());
+  CHECK(c.end_holdoff(t));
+  CHECK(!c.end_holdoff(t));
+  CHECK(!c.holdoff_active());
+  c.loop(t);
+  CHECK(bus.sent.size() == 1 && bus.sent[0].id == ID_POLL);
+  CHECK(c.state(t) == CanState::STARTING);
+}
+
 int main() {
   test_hard_voltage_cap();
   test_overvoltage_trip();
@@ -1061,6 +1156,9 @@ int main() {
   test_standby_frame();
   test_standby_command();
   test_standby_refusals_and_outcomes();
+  test_emergency_frames();
+  test_emergency_commands();
+  test_end_holdoff();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

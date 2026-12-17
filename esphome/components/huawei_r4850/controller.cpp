@@ -251,6 +251,32 @@ SubmitResult Controller::gate_(uint32_t now) const {
   return SubmitResult::ACCEPTED;
 }
 
+SubmitResult Controller::submit_emergency(bool shutdown, uint32_t now, uint32_t *seq_out) {
+  const SubmitResult g = gate_(now);
+  if (g != SubmitResult::ACCEPTED)
+    return g;
+  cmd_ = Command{};
+  cmd_.seq = next_seq_++;
+  cmd_.kind = CmdKind::EMERGENCY;
+  cmd_.requested = shutdown ? 1 : 0;
+  cmd_.raw = shutdown ? 1 : 0;
+  cmd_.state = CmdState::QUEUED;
+  cmd_.queued_at = now;
+  cmd_.frame = proto::make_emergency_request(shutdown);
+  if (seq_out != nullptr)
+    *seq_out = cmd_.seq;
+  return SubmitResult::ACCEPTED;
+}
+
+bool Controller::end_holdoff(uint32_t now) {
+  if (holdoff_done_)
+    return false;
+  holdoff_done_ = true;
+  poll_started_ = false;
+  polling_since_ = now;
+  return true;
+}
+
 SubmitResult Controller::submit_standby(uint32_t now, uint32_t *seq_out) {
   const SubmitResult g = gate_(now);
   if (g != SubmitResult::ACCEPTED)
@@ -324,8 +350,10 @@ void Controller::on_ack_(const proto::Frame &f, uint32_t now) {
   if (!proto::decode_ack(f, &a))
     return;
   const bool waiting = cmd_.state == CmdState::SENT || (cmd_.state == CmdState::TIMEOUT && !cmd_.cleared);
-  const bool standby = cmd_.kind == CmdKind::STANDBY;
-  const uint8_t selector = standby ? proto::REG_STANDBY : uint8_t(cmd_.setting);
+  const bool control = cmd_.kind != CmdKind::SETTING;
+  const uint8_t selector = cmd_.kind == CmdKind::STANDBY     ? proto::REG_STANDBY
+                           : cmd_.kind == CmdKind::EMERGENCY ? proto::REG_EMERGENCY
+                                                             : uint8_t(cmd_.setting);
   if (!waiting || a.selector != selector) {
     counters_.stray_acks++;
     return;
@@ -334,8 +362,8 @@ void Controller::on_ack_(const proto::Frame &f, uint32_t now) {
   cmd_.ack_status = a.status;
   cmd_.ack_raw = a.raw;
   cmd_.done_at = now;
-  if (standby) {
-    if (proto::standby_ack_ok(f)) {
+  if (control) {
+    if (proto::control_ack_ok(f, cmd_.frame)) {
       cmd_.state = CmdState::OK;
       cmd_.late = was_timeout;
     } else {
